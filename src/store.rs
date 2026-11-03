@@ -181,6 +181,7 @@ pub const VANISH_TOMBSTONE_JSON: &str = r#"{"vanished":true}"#;
 
 pub struct MessageStore {
     pub conn: Connection,
+    pub(crate) backup_account: Option<String>,
 }
 /// Returns the database path scoped to the active account UIN.
 /// If `uin` is a safe UIN: `accounts/<uin>_history.db`.
@@ -209,7 +210,10 @@ impl MessageStore {
             Connection::open(path)?
         };
         Self::configure_connection(&conn);
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            backup_account: None,
+        })
     }
 
     /// Apply the per-connection settings from `docs/standards/database-and-migrations.md`.
@@ -220,8 +224,10 @@ impl MessageStore {
     fn configure_connection(conn: &Connection) {
         // Best effort: switching the journal needs a lock another writer may hold, and
         // the mode is persistent, so a later open applies it. `:memory:` stays "memory".
-        let _ = conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
         let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
+        let _ = conn.execute_batch(
+            "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;",
+        );
     }
 
      /// Open SQLite database at `path` and initialize table schemas and indices if absent.
@@ -232,6 +238,10 @@ impl MessageStore {
             Connection::open(path)?
         };
         Self::configure_connection(&conn);
+        let user_ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if user_ver > 5 {
+            anyhow::bail!("Phiên bản dữ liệu mới hơn ứng dụng");
+        }
 
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS messages (
@@ -274,21 +284,67 @@ impl MessageStore {
         Self::ensure_edit_history_schema(&conn)?;
         // Per-thread mini script workspace: bảng thread_scripts + thread_data + logs.
         Self::ensure_script_schema(&conn)?;
-        let user_ver = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
-        if user_ver < 1 {
-            conn.execute_batch(
-                "BEGIN;
-                 DELETE FROM messages WHERE text = 'sendBubbleMessage';
-                 PRAGMA user_version = 1;
-                 COMMIT;",
-            )?;
-        }
-        if user_ver < 2 {
-            Self::heal_sync_v2_misdecoded_rows(&conn)?;
-            conn.execute_batch("PRAGMA user_version = 2;")?;
+        if user_ver < 5 {
+            Self::migrate_backup_schema(&conn)?;
         }
 
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            backup_account: None,
+        })
+    }
+
+    pub(crate) fn open_for_backup_account(uin: &str) -> Result<Self> {
+        if !crate::account_manager::is_safe_uin(uin) {
+            anyhow::bail!("Thiếu mã tài khoản hiện tại");
+        }
+        let mut store = Self::open(&db_path_for_account(uin))?;
+        store.backup_account = Some(uin.to_string());
+        Ok(store)
+    }
+
+    fn migrate_backup_schema(conn: &Connection) -> Result<()> {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let migration = (|| -> Result<()> {
+            let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if version > 5 {
+                anyhow::bail!("Phiên bản dữ liệu mới hơn ứng dụng");
+            }
+            if version < 1 {
+                conn.execute_batch("DELETE FROM messages WHERE text = 'sendBubbleMessage';")?;
+            }
+            if version < 2 || matches!(version, 3 | 4) {
+                // Versions 3 and 4 came from older Desktop backup preview builds.
+                Self::heal_sync_v2_misdecoded_rows(conn)?;
+            }
+            if version < 5 {
+                conn.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS backup_media (
+                        msg_id TEXT PRIMARY KEY REFERENCES messages(msg_id) ON DELETE CASCADE,
+                        data BLOB NOT NULL,
+                        extension TEXT NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS backup_unknown_records (
+                        msg_id TEXT PRIMARY KEY REFERENCES messages(msg_id) ON DELETE CASCADE,
+                        payload TEXT NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS profile_owner (
+                        id INTEGER PRIMARY KEY CHECK(id=1),
+                        account_id TEXT NOT NULL
+                    );
+                    PRAGMA user_version = 5;",
+                )?;
+            }
+            Ok(())
+        })();
+        match migration {
+            Ok(()) => conn.execute_batch("COMMIT")?,
+            Err(error) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     /// Persist an enriched [`crate::chat::OaRichCard`] into `messages.raw_json` for `msg_id`.
@@ -458,16 +514,12 @@ impl MessageStore {
         }
 
         if !updates.is_empty() {
-            let tx = conn.unchecked_transaction()?;
-            {
-                let mut upd_stmt = tx.prepare(
-                    "UPDATE messages SET text = ?2, msg_type = ?3, raw_json = ?4 WHERE msg_id = ?1",
-                )?;
-                for (mid, new_text, new_type, new_raw) in updates {
-                    let _ = upd_stmt.execute(params![mid, new_text, new_type, new_raw]);
-                }
+            let mut statement = conn.prepare(
+                "UPDATE messages SET text = ?2, msg_type = ?3, raw_json = ?4 WHERE msg_id = ?1",
+            )?;
+            for (msg_id, text, msg_type, raw_json) in updates {
+                statement.execute(params![msg_id, text, msg_type, raw_json])?;
             }
-            tx.commit()?;
         }
         Ok(())
     }
@@ -1424,6 +1476,76 @@ impl MessageStore {
             .unwrap_or_default()
     }
 
+    /// Return whether a local profile has an explicit account owner.
+    ///
+    /// # Errors
+    /// Returns an error if the ownership record cannot be read.
+    pub fn profile_is_bound(&self) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM profile_owner WHERE id=1)",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Check a bound profile against an account; an unbound profile returns true.
+    ///
+    /// # Errors
+    /// Returns an error if the ownership record cannot be read.
+    pub fn profile_allows_account(&self, account_id: &str) -> Result<bool> {
+        use rusqlite::OptionalExtension;
+        if account_id.is_empty() {
+            return Ok(false);
+        }
+        let owner: Option<String> = self
+            .conn
+            .query_row("SELECT account_id FROM profile_owner WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(owner.as_deref().map_or(true, |id| id == account_id))
+    }
+
+    /// Bind an empty profile to an account, or verify its existing binding.
+    ///
+    /// # Errors
+    /// Rejects a different account and refuses to claim an unbound nonempty history.
+    pub fn ensure_profile_owner(&mut self, account_id: &str) -> Result<()> {
+        use rusqlite::OptionalExtension;
+        if account_id.is_empty() {
+            anyhow::bail!("Thiếu mã tài khoản hiện tại");
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let owner: Option<String> = tx
+            .query_row("SELECT account_id FROM profile_owner WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        match owner {
+            Some(owner) if owner != account_id => {
+                anyhow::bail!("Hồ sơ dữ liệu thuộc tài khoản khác")
+            }
+            Some(_) => {}
+            None => {
+                let occupied: bool =
+                    tx.query_row("SELECT EXISTS(SELECT 1 FROM messages LIMIT 1)", [], |r| {
+                        r.get(0)
+                    })?;
+                if occupied {
+                    anyhow::bail!("Lịch sử hiện có chưa xác minh chủ sở hữu; hãy dùng hồ sơ mới");
+                }
+                tx.execute(
+                    "INSERT INTO profile_owner(id,account_id) VALUES(1,?1)",
+                    [account_id],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Insert a message. Returns `true` if a new row was inserted, `false` if already existed.
     /// Expiry tombstones (`[Tin nhắn đã biến mất]`, empty raw_json) MUST overwrite the
     /// original row — otherwise the sweep re-persists expiry every 2s tick and a
@@ -2156,6 +2278,7 @@ impl MessageStore {
                 } else {
                     crate::ui::clock()
                 };
+                let mut backup_wire = None;
                 let mut sticker_id = None;
                 let mut sticker_cate_id = None;
                 let mut sticker_type = None;
@@ -2234,6 +2357,7 @@ impl MessageStore {
                         continue;
                     }
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&sm.raw_json) {
+                        backup_wire = val.get("backup_wire").cloned();
                         sticker_id = val
                             .get("stickerId")
                             .or_else(|| val.get("id"))
@@ -2374,7 +2498,7 @@ impl MessageStore {
                         final_text = "[Video]".to_string();
                     }
                 }
-                let cm = ChatMessage {
+                let mut cm = ChatMessage {
                     id: sm.msg_id,
                     sender: if !sm.sender_name.is_empty() {
                         sm.sender_name
@@ -2415,9 +2539,21 @@ impl MessageStore {
 
                     ..Default::default()
                 };
+                if let Some(wire) = backup_wire {
+                    cm.wire_ref = crate::message_model::WireMessageRef::from_raw(&wire);
+                }
+                let has_backup_media: bool = self.conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM backup_media WHERE msg_id = ?1)",
+                    [&cm.id],
+                    |r| r.get(0),
+                )?;
+                if has_backup_media {
+                    cm.backup_media_ref = Some(format!("backup-media:{}", cm.id));
+                }
                 if let Some(existing) = t.messages.iter_mut().find(|existing| {
                     (!existing.id.is_empty() && existing.id == cm.id)
-                        || (existing.text == cm.text
+                        || ((existing.id.is_empty() || cm.id.is_empty())
+                            && existing.text == cm.text
                             && existing.is_outgoing == cm.is_outgoing
                             && (existing.ts == cm.ts
                                 || (existing.ts != 0
@@ -2449,6 +2585,9 @@ impl MessageStore {
                         && cm.kind != crate::message_model::MessageKind::Recall
                     {
                         existing.kind = cm.kind;
+                    }
+                    if existing.backup_media_ref.is_none() {
+                        existing.backup_media_ref = cm.backup_media_ref.clone();
                     }
                     if existing.sticker_id.is_none() && cm.sticker_id.is_some() {
                         existing.sticker_id = cm.sticker_id;
@@ -2537,6 +2676,15 @@ impl MessageStore {
 impl From<&ChatMessage> for StoredMessage {
     fn from(m: &ChatMessage) -> Self {
         let mut meta = serde_json::Map::new();
+        if m.id.starts_with("backup:") && !m.wire_ref.fields.is_empty() {
+            meta.insert(
+                "backup_wire".into(),
+                serde_json::Value::Object(m.wire_ref.fields.clone().into_iter().collect()),
+            );
+            if let Some(original) = &m.wire_ref.server_id {
+                meta.insert("backup_original_msg_id".into(), original.clone());
+            }
+        }
         let msg_type = if let Some(sid) = m.sticker_id {
             let cid = m.sticker_cate_id.unwrap_or(0);
             let st = m.sticker_type.unwrap_or(7);

@@ -3520,6 +3520,31 @@ fn render_attachment_card(
     preview_loading: bool,
     preview_error: Option<&str>,
 ) -> Option<BubbleAction> {
+    if let Some(url) = &msg.backup_media_ref {
+        if kind == AttachmentKind::Image {
+            return render_image_file_card(
+                ui,
+                msg,
+                file_name,
+                text_col,
+                pal,
+                max_text_width,
+                sticker_textures,
+                loading_stickers,
+                failed_stickers,
+                preview,
+                preview_loading,
+                preview_error,
+            );
+        }
+        return ui
+            .button(format!("Lưu tệp đã khôi phục: {file_name}"))
+            .clicked()
+            .then(|| BubbleAction::DownloadFile {
+                url: url.clone(),
+                file_name: file_name.to_string(),
+            });
+    }
     match kind {
         AttachmentKind::Image => render_image_file_card(
             ui,
@@ -3582,8 +3607,9 @@ fn render_image_file_card(
     preview_error: Option<&str>,
 ) -> Option<BubbleAction> {
     let preview_url = msg
-        .link_thumb
+        .backup_media_ref
         .as_deref()
+        .or(msg.link_thumb.as_deref())
         .filter(|u| !u.is_empty() && !u.to_ascii_lowercase().contains("/renewmedia"))
         .or_else(|| {
             msg.link_url
@@ -3611,8 +3637,9 @@ fn render_image_file_card(
         if tex.is_some() || loading {
             let (thumb_w, thumb_h) = image_file_preview_size(max_text_width);
             let full_url = msg
-                .link_url
+                .backup_media_ref
                 .as_deref()
+                .or(msg.link_url.as_deref())
                 .filter(|u| !u.is_empty() && !u.to_ascii_lowercase().contains("/renewmedia"))
                 .unwrap_or(url)
                 .to_string();
@@ -3746,7 +3773,7 @@ fn render_image_file_card(
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text("Tải ảnh về máy (thư mục Downloads)");
                     if save_resp.clicked() {
-                        if let Some(dl_url) = msg.link_url.as_deref().filter(|u| !u.is_empty()) {
+                        if let Some(dl_url) = msg.backup_media_ref.as_deref().or(msg.link_url.as_deref()).filter(|u| !u.is_empty()) {
                             action = Some(BubbleAction::SaveMedia {
                                 url: dl_url.to_string(),
                                 file_name: file_name.to_string(),
@@ -4429,6 +4456,9 @@ pub(super) fn is_zalo_file_or_video_message(msg: &ChatMessage) -> bool {
 
 /// Full-size URL the image viewer opens for a photo message (falls back to the thumb).
 pub(super) fn photo_open_target(msg: &ChatMessage, thumb_url: &str) -> String {
+    if let Some(url) = &msg.backup_media_ref {
+        return url.clone();
+    }
     msg.link_url
         .as_deref()
         .filter(|u| !u.is_empty() && crate::chat::is_safe_external_image_url(u))
@@ -4438,6 +4468,9 @@ pub(super) fn photo_open_target(msg: &ChatMessage, thumb_url: &str) -> String {
 }
 
 pub(super) fn photo_primary_url(msg: &ChatMessage) -> Option<&str> {
+    if let Some(url) = msg.backup_media_ref.as_deref() {
+        return Some(url);
+    }
     if let Some(th) = msg
         .link_thumb
         .as_deref()
@@ -6322,11 +6355,7 @@ pub(super) fn bubble_context_menu(
                             {
                                 action = Some(BubbleAction::OpenImagePopup {
                                     tex_key: crate::gui::thumb_cache_key(thumb_url),
-                                    full_url: msg
-                                        .link_url
-                                        .clone()
-                                        .filter(|u| !u.is_empty())
-                                        .unwrap_or_else(|| thumb_url.to_string()),
+                                    full_url: photo_open_target(msg, thumb_url),
                                     title: msg
                                         .link_title
                                         .clone()
@@ -6349,11 +6378,7 @@ pub(super) fn bubble_context_menu(
                                 .clicked()
                             {
                                 action = Some(BubbleAction::SaveMedia {
-                                    url: msg
-                                        .link_url
-                                        .clone()
-                                        .filter(|u| !u.is_empty())
-                                        .unwrap_or_else(|| thumb_url.to_string()),
+                                    url: photo_open_target(msg, thumb_url),
                                     file_name: msg.link_title.clone().unwrap_or_default(),
                                 });
                                 close_menu = true;
