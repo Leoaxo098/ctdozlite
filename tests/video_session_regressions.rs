@@ -39,6 +39,20 @@ mod session {
     use super::*;
 
     #[test]
+    fn capture_selection_waits_for_discovery_without_requiring_camera_reenablement() {
+        assert_eq!(select_camera_after_discovery(&[], "", false).unwrap(), None);
+        assert!(select_camera_after_discovery(&[], "", true).is_err());
+        let devices = vec![camera::CameraDevice {
+            id: "nokhwa:index:0".into(),
+            label: "Camera".into(),
+        }];
+        assert_eq!(
+            select_camera_after_discovery(&devices, "Camera [nokhwa:index:0]", true).unwrap(),
+            Some("nokhwa:index:0".into())
+        );
+    }
+
+    #[test]
     fn late_video_leg_inherits_camera_off_permission() {
         let primary = VideoSession::acquire(None, true, false);
         assert!(!primary.camera_enabled().load(Ordering::Acquire));

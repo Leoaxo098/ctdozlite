@@ -4,6 +4,15 @@ include!("../src/video/codec.rs");
 mod tests {
     use super::*;
 
+    #[test]
+    fn slice_header_unescape_ignores_coded_data_and_accepts_terminal_prevention() {
+        assert_eq!(unescape(&[0, 0, 3]).unwrap(), vec![0, 0]);
+        assert!(unescape(&[0, 0, 3, 4]).is_err());
+        let mut nal = vec![1; 1024 * 1024];
+        nal.extend_from_slice(&[0, 0, 3, 4]);
+        assert_eq!(unescape_prefix(&nal, 64).unwrap(), vec![1; 64]);
+    }
+
     fn red_rgb(width: usize, height: usize) -> Vec<u8> {
         [240, 20, 20].repeat(width * height)
     }

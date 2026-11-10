@@ -8,6 +8,105 @@ mod tests {
     use super::*;
 
     #[test]
+    fn extra_stream_recovery_does_not_request_healthy_primary_keyframes() {
+        let make_stream = |ssrc: u32, synced: bool, active: bool| {
+            let queue = Arc::new(crate::video::decode_queue::DecodeQueue::default());
+            queue.synced.store(synced, Ordering::Release);
+            (
+                ssrc,
+                String::new(),
+                crate::video::ingress::VideoIngress::default(),
+                queue,
+                active.then(std::time::Instant::now),
+            )
+        };
+        let streams = vec![
+            make_stream(11, false, true),
+            make_stream(12, true, true),
+            make_stream(13, false, false),
+            make_stream(11, false, true),
+        ];
+        assert_eq!(video_pli_targets(10, false, &streams), vec![11]);
+        assert_eq!(video_pli_targets(10, true, &streams), vec![10, 11]);
+    }
+
+    #[test]
+    fn first_recovery_unit_survives_sequence_loss_and_timestamp_change() {
+        for next_sequence in [2_u16, 3] {
+            let mut ingress = crate::video::ingress::VideoIngress::default();
+            let queue = crate::video::decode_queue::DecodeQueue::default();
+            let packet = |sequence: u16, timestamp: u32| {
+                let mut rtp = [0_u8; 12];
+                rtp[2..4].copy_from_slice(&sequence.to_be_bytes());
+                rtp[4..8].copy_from_slice(&timestamp.to_be_bytes());
+                rtp
+            };
+            receive_video_packet(
+                &mut ingress,
+                &queue,
+                &packet(1, 1),
+                &[0x1c, 0x80, 0, 0, 1, 0x61],
+            );
+            receive_video_packet(
+                &mut ingress,
+                &queue,
+                &packet(next_sequence, 2),
+                &[0x1c, 0x80, 0, 0, 1, 0x65],
+            );
+            receive_video_packet(
+                &mut ingress,
+                &queue,
+                &packet(next_sequence + 1, 2),
+                &[0x1c, 0x40, 9],
+            );
+            assert_eq!(
+                queue.pop(Duration::ZERO),
+                (true, Some(vec![0, 0, 1, 0x65, 9]))
+            );
+        }
+    }
+
+    #[test]
+    fn live_camera_uses_native_gop_instead_of_frozen_synthetic_counters() {
+        assert!(!should_force_video_keyframe(
+            true,
+            false,
+            15,
+            H264_PSLICES.len(),
+            false
+        ));
+        assert!(should_force_video_keyframe(
+            false,
+            false,
+            15,
+            H264_PSLICES.len(),
+            false
+        ));
+        assert!(should_force_video_keyframe(true, true, 16, 0, false));
+        assert!(should_force_video_keyframe(true, false, 16, 0, true));
+    }
+
+    #[test]
+    fn failed_camera_rescan_retains_both_camera_snapshots_and_updates_microphones() {
+        let original = crate::video::camera::CameraDevice {
+            id: "nokhwa:index:0".into(),
+            label: "Camera".into(),
+        };
+        let mut cameras = vec![original.clone()];
+        let label = "Camera [nokhwa:index:0]".to_string();
+        let mut cache = Some((vec!["Old microphone".into()], vec![label.clone()]));
+        assert!(update_device_snapshots(
+            &mut cameras,
+            &mut cache,
+            vec!["New microphone".into()],
+            Err(anyhow::anyhow!("enumeration failed"))
+        )
+        .is_err());
+        assert_eq!(cameras, vec![original]);
+        assert_eq!(cache, Some((vec!["New microphone".into()], vec![label])));
+    }
+
+    #[test]
     fn native_codec_roundtrips_zalo_fragments_and_recovers_after_loss() {
         use crate::video::{
             codec::{VideoDecoder, VideoEncoder},
