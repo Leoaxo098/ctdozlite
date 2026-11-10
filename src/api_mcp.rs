@@ -395,7 +395,9 @@ async fn execute_tool_call(
 ) -> (bool, Value) {
     // The GUI server survives account switches; bind both history and requests to
     // one session snapshot instead of continuing to use its legacy startup path.
-    if db_path == "zalo_history.db" && name != "zalo_status" && session.lock().await.login.is_none()
+    if matches!(db_path, "zalo_history.db" | ":memory:")
+        && name != "zalo_status"
+        && session.lock().await.login.is_none()
     {
         return (true, json!({"error": "Chưa đăng nhập phiên Zalo"}));
     }
