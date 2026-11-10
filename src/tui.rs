@@ -104,8 +104,8 @@ struct PromptState {
 enum ConfirmKind {
     Logout,
     DeleteMessage,
-    /// Drop local message history (`zalo_history.db` + `threads_cache.json`) while
-    /// keeping the session (#21).
+    /// Clear `accounts/<uin>_history.db` and remove `accounts/<uin>_threads.json`
+    /// and shared `threads_cache.json`, keeping the session and migration marker (#21).
     WipeLocalData,
 }
 
@@ -194,7 +194,10 @@ enum BgEvent {
     UpdateAvailable(crate::gui::UpdateCheckResult),
     SendFailed(String),
     ActionFailed(String),
-    LocalResetDone(std::result::Result<String, String>),
+    LocalResetDone {
+        logout: bool,
+        result: std::result::Result<String, String>,
+    },
 }
 
 /// Braille spinner frames (omp-style busy indicator).
@@ -1913,17 +1916,22 @@ impl<'a> TuiApp<'a> {
     }
 
     fn run_confirm(&mut self, action: ConfirmAction) {
+        self.run_confirm_in(action, std::path::Path::new("."));
+    }
+
+    fn run_confirm_in(&mut self, action: ConfirmAction, root: &std::path::Path) {
         match action.kind {
             ConfirmKind::Logout | ConfirmKind::WipeLocalData => {
                 if self.local_reset_pending {
                     return;
                 }
                 let Some(uin) = self.account_uin() else {
+                    self.status = "Không xác định được tài khoản; vui lòng đăng nhập lại trước khi xoá dữ liệu.".into();
                     return;
                 };
                 let logout = action.kind == ConfirmKind::Logout;
                 self.local_reset_pending = true;
-                self.store = None;
+                let store = self.store.take();
                 let tasks = self
                     .background_tasks
                     .get_mut()
@@ -1932,36 +1940,30 @@ impl<'a> TuiApp<'a> {
                 for task in &tasks {
                     task.abort();
                 }
-                if logout {
-                    self.session.logout();
-                    self.threads.clear();
-                    self.filtered.clear();
-                    self.list_state.select(None);
-                    self.unread.clear();
-                    self.selected_thread = 0;
-                    self.selected_msg = None;
-                }
                 self.status = "Đang xoá dữ liệu cục bộ…".into();
                 let tx = self.bg_tx.clone();
+                let root = root.to_path_buf();
                 tokio::spawn(async move {
                     // Await cancelled tasks before deleting so an old snapshot cannot restore history.
                     for task in tasks {
                         let _ = task.await;
                     }
                     let result = tokio::task::spawn_blocking(move || -> Result<String> {
+                        // SQLite close/checkpoint belongs on the blocking worker too.
+                        drop(store);
                         if logout {
-                            crate::account_manager::logout_account(&uin)?;
-                            remove_owned_thread_caches(std::path::Path::new("."), &uin)?;
+                            crate::account_manager::logout_account_in(&root, &uin)?;
+                            remove_owned_thread_caches(&root, &uin)?;
                             Ok("Đã đăng xuất. Bấm 'q' để thoát.".into())
                         } else {
-                            wipe_account_history_in(std::path::Path::new("."), &uin)?;
+                            wipe_account_history_in(&root, &uin)?;
                             Ok("Đã xoá dữ liệu tin nhắn cục bộ (session giữ nguyên).".into())
                         }
                     })
                     .await
                     .map_err(|error| error.to_string())
                     .and_then(|result| result.map_err(|error| error.to_string()));
-                    let _ = tx.send(BgEvent::LocalResetDone(result));
+                    let _ = tx.send(BgEvent::LocalResetDone { logout, result });
                 });
             }
             ConfirmKind::DeleteMessage => {
@@ -2227,7 +2229,7 @@ impl<'a> TuiApp<'a> {
             }
             KeyCode::Char('w') if self.focus != Focus::Input => {
                 self.confirm = Some(ConfirmAction {
-                    question: "Xoá lịch sử tin nhắn cục bộ (zalo_history.db, threads_cache.json)?"
+                    question: "Xoá lịch sử tin nhắn cục bộ (accounts/<uin>_history.db, accounts/<uin>_threads.json, threads_cache.json)?"
                         .into(),
                     detail: "Session đăng nhập giữ nguyên. Thao tác này không thể hoàn tác.".into(),
                     kind: ConfirmKind::WipeLocalData,
@@ -2238,7 +2240,7 @@ impl<'a> TuiApp<'a> {
             }
             KeyCode::Char('x') if self.focus != Focus::Input => {
                 self.confirm = Some(ConfirmAction {
-                    question: "Đăng xuất và xoá session.json, threads_cache.json?".into(),
+                    question: "Đăng xuất và xoá session.json, accounts/<uin>.json, accounts/<uin>_threads.json, threads_cache.json?".into(),
                     detail: "Thao tác này không thể hoàn tác.".into(),
                     kind: ConfirmKind::Logout,
                     thread_id: String::new(),
@@ -2504,25 +2506,34 @@ impl<'a> TuiApp<'a> {
 
     fn check_background_events(&mut self) {
         while let Ok(event) = self.bg_rx.try_recv() {
-            if self.local_reset_pending && !matches!(&event, BgEvent::LocalResetDone(_)) {
+            if self.local_reset_pending && !matches!(&event, BgEvent::LocalResetDone { .. }) {
                 continue;
             }
             if self.session.login.is_none()
                 && !matches!(
                     &event,
-                    BgEvent::LocalResetDone(_) | BgEvent::UpdateAvailable(_)
+                    BgEvent::LocalResetDone { .. } | BgEvent::UpdateAvailable(_)
                 )
             {
                 continue;
             }
             match event {
-                BgEvent::LocalResetDone(result) => {
+                BgEvent::LocalResetDone { logout, result } => {
                     self.local_reset_pending = false;
                     self.poll_inflight = false;
                     // Aborted sticker requests cannot send their completion events.
                     self.sticker.loading = false;
                     match result {
                         Ok(status) => {
+                            if logout {
+                                self.session.logout();
+                                self.threads.clear();
+                                self.filtered.clear();
+                                self.list_state.select(None);
+                                self.unread.clear();
+                                self.selected_thread = 0;
+                                self.selected_msg = None;
+                            }
                             for thread in &mut self.threads {
                                 thread.messages.clear();
                                 thread.preview.clear();
@@ -4114,7 +4125,7 @@ fn centered_box(width: u16, height: u16, area: Rect) -> Rect {
 
 fn render_confirm(f: &mut Frame, area: Rect, action: &ConfirmAction) {
     let w = ((area.width as usize * 76) / 100).max(54) as u16;
-    let h = ((area.height as usize * 36) / 100).max(9) as u16;
+    let h = ((area.height as usize * 50) / 100).max(9) as u16;
     let modal_area = centered_box(w, h, area);
     f.render_widget(Clear, modal_area);
 

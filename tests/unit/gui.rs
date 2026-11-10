@@ -592,4 +592,49 @@ mod tests {
         fast_scroll.scroll_speed = -1.0;
         assert!((fast_scroll.normalized_scroll_speed() - 2.2).abs() < f32::EPSILON);
     }
+    #[test]
+    fn cached_history_is_preserved_only_for_its_authenticated_owner() {
+        assert!(super::same_history_owner("account-a", "account-a"));
+        assert!(!super::same_history_owner("account-a", "account-b"));
+        assert!(!super::same_history_owner("", "account-b"));
+        assert!(!super::same_history_owner("", ""));
+    }
+
+    fn video_frame(color: eframe::egui::Color32) -> eframe::egui::ColorImage {
+        eframe::egui::ColorImage::new([1, 1], color)
+    }
+
+    #[test]
+    fn wiping_history_rejects_old_work_without_interrupting_call_frames() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let root = super::GuiTx::new(tx, eframe::egui::Context::default());
+        let old = root.scoped();
+        let call = old.for_call();
+        let video = call.begin_video_generation();
+        // Drain the initial video wake before testing the queued history completion.
+        rx.try_recv().unwrap();
+        old.send(super::GuiEvent::ThreadsUpdated(Vec::new()))
+            .unwrap();
+        let current = root.advance_work();
+        assert!(!old.is_current());
+        assert!(call.is_current());
+        assert!(rx.recv().unwrap().for_current_account().is_none());
+        old.send(super::GuiEvent::ThreadsUpdated(Vec::new()))
+            .unwrap();
+        assert!(rx.recv().unwrap().for_current_account().is_none());
+        current.send(super::GuiEvent::LocalDataWiped).unwrap();
+        assert!(matches!(
+            rx.recv().unwrap().for_current_account(),
+            Some(super::GuiEvent::LocalDataWiped)
+        ));
+        assert!(call.send_video_frame(
+            video,
+            "call_remote_video",
+            video_frame(eframe::egui::Color32::WHITE)
+        ));
+        root.advance_account();
+        assert!(!call.is_current());
+    }
+
+
 }

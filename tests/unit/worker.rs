@@ -217,4 +217,120 @@ mod account_task_tests {
         assert!(receiver.try_recv().is_err());
     }
 
+    #[test]
+    fn stale_background_work_is_quiet_but_user_mutations_get_a_notice() {
+        let automatic = [
+            WorkerCmd::PollMessages {
+                known_threads: Vec::new(),
+            },
+            WorkerCmd::RefreshThreads,
+            WorkerCmd::PersistThreads {
+                uin: "account-a".into(),
+                threads: Vec::new(),
+            },
+            WorkerCmd::LoadScheduledMessages {
+                uin: "account-a".into(),
+                notify_sent: false,
+            },
+        ];
+        for command in automatic {
+            assert!(command.stale_notice().is_none());
+        }
+        assert!(WorkerCmd::SendMessage {
+            to_id: "peer-1".into(),
+            text: "Test".into(),
+            is_group: false
+        }
+        .stale_notice()
+        .is_some());
+        assert!(WorkerCmd::RefreshThreadsManual.stale_notice().is_some());
+    }
+
+    #[tokio::test]
+    async fn failed_switch_restores_credentials_and_emits_a_scope_rebind() {
+        let mut previous = Session::new(false, false, false).unwrap();
+        previous.login = Some(crate::session::LoginInfo {
+            uin: "account-a".into(),
+            ..Default::default()
+        });
+        previous.zpw_sek = Some("fake-original-credential".into());
+        let live = std::sync::Arc::new(tokio::sync::Mutex::new(previous.clone()));
+        let (sender, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let (events, completions) = std::sync::mpsc::channel();
+        let root = GuiTx::new(events, egui::Context::default());
+        let tx = WorkerTx::new(sender, "account-a".into(), &root);
+        tx.send(WorkerCmd::RefreshThreads).unwrap();
+        let current = root.advance_account();
+        live.lock().await.logout();
+        restore_failed_switch(&live, previous, &current, "Test missing profile").await;
+        let restored = live.lock().await.clone();
+        assert_eq!(
+            restored.zpw_sek.as_deref(),
+            Some("fake-original-credential")
+        );
+        assert!(matches!(
+            completions.try_recv().unwrap().for_current_account(),
+            Some(GuiEvent::AccountSwitchFailed(_))
+        ));
+        // This is the same rebind performed when the GUI consumes the terminal event.
+        assert_eq!(restored.login.unwrap().uin, "account-a");
+        tx.rebind_visible_scope();
+        assert!(!commands.try_recv().unwrap().origin_is_current());
+        tx.send(WorkerCmd::RefreshThreads).unwrap();
+        assert!(commands.try_recv().unwrap().origin_is_current());
+    }
+
+    #[tokio::test]
+    async fn wipe_waits_for_non_abortable_history_writes() {
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut writes = tokio::task::JoinSet::new();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let finished = std::sync::Arc::new(AtomicBool::new(false));
+        let did_finish = finished.clone();
+        let result = spawn_history_write(&mut writes, move || -> anyhow::Result<()> {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            did_finish.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+        tasks.spawn(async move {
+            let _ = result.await;
+        });
+        started_rx.await.unwrap();
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+        let drain = stop_history_tasks(&mut tasks, &mut writes);
+        tokio::pin!(drain);
+        assert!(std::future::Future::poll(
+            drain.as_mut(),
+            &mut std::task::Context::from_waker(std::task::Waker::noop()),
+        )
+        .is_pending());
+        release_tx.send(()).unwrap();
+        drain.await;
+        assert!(finished.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn work_reset_keeps_queued_old_snapshots_rejected_until_ui_rebinds() {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (events, _) = std::sync::mpsc::channel();
+        let root = GuiTx::new(events, egui::Context::default());
+        let tx = WorkerTx::new(sender, "account-a".into(), &root);
+        tx.send(WorkerCmd::PersistThreads {
+            uin: "account-a".into(),
+            threads: Vec::new(),
+        })
+        .unwrap();
+        root.advance_work();
+        assert!(!receiver.try_recv().unwrap().origin_is_current());
+        tx.send(WorkerCmd::RefreshThreads).unwrap();
+        assert!(!receiver.try_recv().unwrap().origin_is_current());
+        tx.set_visible_account("account-a");
+        tx.send(WorkerCmd::RefreshThreads).unwrap();
+        assert!(receiver.try_recv().unwrap().origin_is_current());
+    }
+
+
 }

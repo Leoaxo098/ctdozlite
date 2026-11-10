@@ -863,4 +863,77 @@ mod tests {
             "confirm footer clipped at 80x24"
         );
     }
+    #[test]
+    fn logout_without_an_account_reports_why_no_cleanup_was_started() {
+        let mut session = Session::new(false, false, false).unwrap();
+        let mut app = TuiApp::new(&mut session, Vec::new());
+        app.run_confirm(ConfirmAction {
+            question: String::new(),
+            detail: String::new(),
+            kind: ConfirmKind::Logout,
+            thread_id: String::new(),
+            msg_id: String::new(),
+        });
+        assert!(!app.local_reset_pending);
+        assert!(app.status.contains("đăng nhập lại"));
+    }
+
+    #[tokio::test]
+    async fn failed_logout_keeps_its_identity_until_cleanup_can_be_retried() {
+        let root = std::env::temp_dir().join(format!(
+            "ctdozlite-logout-retry-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("accounts/account-a.json")).unwrap();
+        std::fs::write(root.join("session.json"), b"synthetic test fixture").unwrap();
+        let mut session = Session::new(false, false, false).unwrap();
+        let mut app = TuiApp::new(&mut session, Vec::new());
+        app.session.login = Some(crate::session::LoginInfo {
+            uin: "account-a".into(),
+            ..Default::default()
+        });
+        let action = || ConfirmAction {
+            question: String::new(),
+            detail: String::new(),
+            kind: ConfirmKind::Logout,
+            thread_id: String::new(),
+            msg_id: String::new(),
+        };
+        app.run_confirm_in(action(), &root);
+        let kept_until_completion = app.account_uin().is_some();
+        wait_for_test_reset(&mut app).await;
+        let can_retry = app.account_uin().as_deref() == Some("account-a");
+        let error_shown = app.status.contains("Không thể xoá");
+        let credentials_remain = root.join("session.json").is_file();
+        std::fs::remove_dir(root.join("accounts/account-a.json")).unwrap();
+        app.run_confirm_in(action(), &root);
+        let retry_started = app.local_reset_pending;
+        wait_for_test_reset(&mut app).await;
+        let cleanup_finished = app.session.login.is_none() && !root.join("session.json").exists();
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(
+            kept_until_completion,
+            "memory logout must follow successful disk cleanup"
+        );
+        assert!(can_retry && error_shown && credentials_remain);
+        assert!(retry_started && cleanup_finished);
+    }
+
+    async fn wait_for_test_reset(app: &mut TuiApp<'_>) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while app.local_reset_pending {
+                app.check_background_events();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+
 }

@@ -228,6 +228,29 @@ impl MessageStore {
         if !legacy_path.is_file() {
             return Ok(store);
         }
+        // The current login does not prove who wrote a database left behind by logout.
+        // Unowned history stays untouched for explicit import through Settings.
+        // The Sync settings and docs/KHAC_PHUC_SU_CO.md explain this upgrade step.
+        let probe =
+            Connection::open_with_flags(&legacy_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let has_metadata: bool = probe.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'account_store_metadata')",
+            [], |row| row.get(0),
+        )?;
+        if !has_metadata {
+            return Ok(store);
+        }
+        let owner: Option<String> = probe
+            .query_row(
+                "SELECT value FROM account_store_metadata WHERE key = 'legacy_owner'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if owner.as_deref() != Some(uin) {
+            return Ok(store);
+        }
+        drop(probe);
         let legacy = Self::open(
             legacy_path
                 .to_str()

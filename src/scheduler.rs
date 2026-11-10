@@ -1,6 +1,6 @@
 //! Scheduled message delivery (`Hẹn giờ gửi tin nhắn` & `Nhắc hẹn`, #38, #24).
 //!
-//! Persists scheduled messages in SQLite (`zalo_history.db`, table `scheduled_messages`)
+//! Persists scheduled messages in account SQLite stores (table `scheduled_messages`)
 //! so pending deliveries survive application restarts. The background worker polls
 //! [`claim_due_scheduled_messages`] and dispatches due items through `chat::send_message`.
 
@@ -10,6 +10,46 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_DB_PATH: &str = "zalo_history.db";
+
+/// Owns delivery for one account until the scheduler task exits.
+/// The file lock excludes another process before recovering ambiguous crash leftovers.
+pub(crate) struct DeliveryWorker {
+    db_path: String,
+    _lock: std::fs::File,
+}
+
+impl DeliveryWorker {
+    /// Acquire exclusive delivery ownership and fail abandoned sends without retrying.
+    ///
+    /// # Errors
+    /// Returns an error if another worker owns delivery or storage cannot be updated.
+    pub(crate) fn start(db_path: &str) -> Result<Self> {
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(format!("{db_path}.scheduler.lock"))?;
+        lock.try_lock()?;
+        let conn = open_scheduler_db(db_path)?;
+        conn.execute(
+            "UPDATE scheduled_messages SET status = 'failed', error_msg = ?1 WHERE status = 'sending'",
+            ["Ứng dụng đã dừng khi đang gửi; tin nhắn có thể đã được gửi. Hãy kiểm tra hội thoại trước khi thử lại."],
+        )?;
+        Ok(Self {
+            db_path: db_path.into(),
+            _lock: lock,
+        })
+    }
+
+    /// Claim due schedules while retaining exclusive delivery ownership.
+    ///
+    /// # Errors
+    /// Returns an error if the account's schedules cannot be read or claimed.
+    pub(crate) fn claim_due(&self, now_ts: i64) -> Result<Vec<ScheduledMessage>> {
+        claim_due_scheduled_messages(&self.db_path, now_ts)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchedulePreset {
@@ -488,3 +528,6 @@ pub fn mark_scheduled_failed(db_path: &str, id: i64, err: &str) -> Result<()> {
     )?;
     Ok(())
 }
+
+#[path = "../tests/unit/scheduler.rs"]
+mod external_tests;
