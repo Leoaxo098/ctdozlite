@@ -1,0 +1,220 @@
+#[cfg(test)]
+use super::*;
+
+
+#[cfg(test)]
+mod account_task_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn replacement_login_invalidates_expired_account_completions() {
+        let session = Session::new(false, false, false).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let root = GuiTx::new(tx, egui::Context::default());
+        let departing = root.scoped();
+        let bridge = crate::call::CallBridge::spawn(
+            std::sync::Arc::new(tokio::sync::Mutex::new(session.clone())),
+            root.clone(),
+            egui::Context::default(),
+        )
+        .for_account(session, departing.clone());
+        let current = authentication_events(&WorkerCmd::RequestQr, departing.clone(), &bridge);
+        assert!(!departing.is_current());
+        assert!(current.is_current());
+        assert!(matches!(
+            rx.try_recv().unwrap().for_current_account(),
+            Some(GuiEvent::LoggedOut)
+        ));
+    }
+
+    #[test]
+    fn explicit_logout_keeps_the_owner_after_runtime_session_expiration() {
+        let session = Session::new(false, false, false).unwrap();
+        let logout = QueuedWorkerCommand {
+            command: WorkerCmd::Logout,
+            origin_uin: Some("account-a".into()),
+            origin_events: None,
+        };
+        assert!(logout.accepts_account(""));
+        assert!(!logout.accepts_account("account-b"));
+        assert_eq!(departing_account_uin(&session, "account-a"), "account-a");
+    }
+
+    #[tokio::test]
+    async fn locked_login_session_does_not_block_app_wide_commands() {
+        let live = std::sync::Arc::new(tokio::sync::Mutex::new(
+            Session::new(false, false, false).unwrap(),
+        ));
+        let held = live.lock().await;
+        assert!(try_command_snapshot(&WorkerCmd::RefreshThreads, &live).is_none());
+        assert!(matches!(
+            try_command_snapshot(&WorkerCmd::CheckForUpdates { silent: true }, &live),
+            Some(None)
+        ));
+        drop(held);
+        assert!(matches!(
+            try_command_snapshot(&WorkerCmd::RefreshThreads, &live),
+            Some(Some(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn priority_commands_bypass_deferred_actions_without_reordering_them() {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut deferred = std::collections::VecDeque::from([QueuedWorkerCommand {
+            command: WorkerCmd::RefreshThreads,
+            origin_uin: None,
+            origin_events: None,
+        }]);
+        sender
+            .send(QueuedWorkerCommand {
+                command: WorkerCmd::RefreshThreadsManual,
+                origin_uin: None,
+                origin_events: None,
+            })
+            .unwrap();
+        sender
+            .send(QueuedWorkerCommand {
+                command: WorkerCmd::CheckForUpdates { silent: true },
+                origin_uin: None,
+                origin_events: None,
+            })
+            .unwrap();
+        let priority = tokio::time::timeout(
+            Duration::from_millis(500),
+            next_worker_command(&mut receiver, &mut deferred),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            priority.command,
+            WorkerCmd::CheckForUpdates { .. }
+        ));
+        sender
+            .send(QueuedWorkerCommand {
+                command: WorkerCmd::Logout,
+                origin_uin: None,
+                origin_events: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            next_worker_command(&mut receiver, &mut deferred)
+                .await
+                .unwrap()
+                .command,
+            WorkerCmd::Logout
+        ));
+        assert!(matches!(
+            next_worker_command(&mut receiver, &mut deferred)
+                .await
+                .unwrap()
+                .command,
+            WorkerCmd::RefreshThreads
+        ));
+        assert!(matches!(
+            next_worker_command(&mut receiver, &mut deferred)
+                .await
+                .unwrap()
+                .command,
+            WorkerCmd::RefreshThreadsManual
+        ));
+    }
+
+    #[test]
+    fn queued_actions_keep_the_visible_account_until_dispatch() {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (events, _events_rx) = std::sync::mpsc::channel();
+        let root = GuiTx::new(events, egui::Context::default());
+        let tx = WorkerTx::new(sender, "account-a".into(), &root);
+        tx.send(WorkerCmd::SendMessage {
+            to_id: "thread-a".into(),
+            text: "Test".into(),
+            is_group: false,
+        })
+        .unwrap();
+        tx.set_visible_account("account-b");
+        let old = receiver.try_recv().unwrap();
+        assert_eq!(old.origin_uin.as_deref(), Some("account-a"));
+        assert!(!old.accepts_account("account-b"));
+        tx.send(WorkerCmd::SendMessage {
+            to_id: "thread-b".into(),
+            text: "Test".into(),
+            is_group: false,
+        })
+        .unwrap();
+        assert!(receiver.try_recv().unwrap().accepts_account("account-b"));
+        tx.send(WorkerCmd::CheckForUpdates { silent: true })
+            .unwrap();
+        assert!(receiver.try_recv().unwrap().accepts_account("account-c"));
+        tx.send_for_account(WorkerCmd::RefreshThreads, "account-a", &root.scoped())
+            .unwrap();
+        assert!(!receiver.try_recv().unwrap().accepts_account("account-b"));
+        root.advance_account();
+        // Until AccountSwitched is rendered, even a matching UIN retains the old UI epoch.
+        tx.send(WorkerCmd::RefreshThreads).unwrap();
+        let old_view = receiver.try_recv().unwrap();
+        assert!(old_view.accepts_account("account-b"));
+        assert!(!old_view.origin_is_current());
+        tx.set_visible_account("account-b");
+        tx.send(WorkerCmd::RefreshThreads).unwrap();
+        assert!(receiver.try_recv().unwrap().origin_is_current());
+    }
+
+    #[tokio::test]
+    async fn dispatched_actions_keep_their_session_after_an_account_switch() {
+        let mut snapshot = Session::new(false, false, false).unwrap();
+        snapshot.zpw_sek = Some("fake-account-a".into());
+        let live = std::sync::Arc::new(tokio::sync::Mutex::new(snapshot.clone()));
+        let commands = [
+            WorkerCmd::SendMessage {
+                to_id: "thread-a".into(),
+                text: "Test".into(),
+                is_group: false,
+            },
+            WorkerCmd::SendSticker {
+                to_id: "thread-a".into(),
+                sticker_id: 1,
+                cate_id: 1,
+                sticker_type: 1,
+                is_group: false,
+            },
+            WorkerCmd::PinMessage {
+                thread_id: "thread-a".into(),
+                is_group: false,
+                msg: Default::default(),
+                pin: true,
+                topic_id: String::new(),
+            },
+        ];
+        let captured: Vec<_> = commands
+            .iter()
+            .map(|command| session_for_command(command, Some(&snapshot), &live))
+            .collect();
+        live.lock().await.zpw_sek = Some("fake-account-b".into());
+        for session in captured {
+            let credentials = tokio::spawn(async move { session.lock().await.zpw_sek.clone() })
+                .await
+                .unwrap();
+            assert_eq!(credentials.as_deref(), Some("fake-account-a"));
+        }
+        assert!(std::sync::Arc::ptr_eq(
+            &live,
+            &session_for_command(&WorkerCmd::RequestQr, Some(&snapshot), &live)
+        ));
+    }
+
+    #[test]
+    fn departing_tasks_cannot_queue_a_new_login_after_switching_accounts() {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (events, _rx) = std::sync::mpsc::channel();
+        let root = GuiTx::new(events, egui::Context::default());
+        let tx = WorkerTx::new(sender, "account-b".into(), &root);
+        let old = root.scoped();
+        root.advance_account();
+        tx.send_if_current(WorkerCmd::RequestQr, &old).unwrap();
+        assert!(receiver.try_recv().is_err());
+    }
+
+}

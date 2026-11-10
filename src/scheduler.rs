@@ -416,8 +416,22 @@ pub fn update_scheduled_message(
 pub fn cancel_scheduled_message(db_path: &str, id: i64) -> Result<bool> {
     let conn = open_scheduler_db(db_path)?;
     let changed = conn.execute(
-        "DELETE FROM scheduled_messages WHERE id = ?1 AND status != 'sent'",
+        "DELETE FROM scheduled_messages WHERE id = ?1 AND status IN ('pending', 'failed')",
         params![id],
+    )?;
+    Ok(changed > 0)
+}
+
+/// Makes an unclaimed schedule due without creating a second delivery path.
+///
+/// # Errors
+/// Returns an error if the account's schedule database cannot be opened or updated.
+pub fn send_scheduled_now(db_path: &str, id: i64, now_ts: i64) -> Result<bool> {
+    let conn = open_scheduler_db(db_path)?;
+    let changed = conn.execute(
+        "UPDATE scheduled_messages SET deliver_at = ?1, status = 'pending', error_msg = ''
+         WHERE id = ?2 AND status IN ('pending', 'failed')",
+        params![now_ts, id],
     )?;
     Ok(changed > 0)
 }

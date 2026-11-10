@@ -1995,6 +1995,12 @@ impl<'a> TuiApp<'a> {
 
     fn handle_key(&mut self, code: KeyCode, mods: KeyModifiers) {
         if self.local_reset_pending {
+            if (mods.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('c'))
+                || code == KeyCode::Char('q')
+            {
+                self.should_quit = true;
+                self.status = "Sẽ thoát sau khi hoàn tất thao tác dữ liệu đã xác nhận…".into();
+            }
             return;
         }
         if mods.contains(KeyModifiers::CONTROL) {
@@ -2513,6 +2519,8 @@ impl<'a> TuiApp<'a> {
                 BgEvent::LocalResetDone(result) => {
                     self.local_reset_pending = false;
                     self.poll_inflight = false;
+                    // Aborted sticker requests cannot send their completion events.
+                    self.sticker.loading = false;
                     match result {
                         Ok(status) => {
                             for thread in &mut self.threads {
@@ -2721,7 +2729,8 @@ async fn run_loop(
     }
     let mut last_poll = std::time::Instant::now();
 
-    while !app.should_quit {
+    // A quit request must drain a confirmed reset rather than aborting its blocking work.
+    while !app.should_quit || app.local_reset_pending {
         app.check_background_events();
         terminal.draw(|f| ui_draw(f, app))?;
 
