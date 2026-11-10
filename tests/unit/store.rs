@@ -1105,4 +1105,155 @@ mod tests {
         drop(st);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn unsupported_encrypted_directory_is_rejected_before_plaintext_rows_are_written() {
+        let root = std::env::temp_dir().join(format!(
+            "ctdozlite-mixed-import-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let source = root.join("source");
+        std::fs::create_dir_all(source.join("Database/_production/user-1/Core/Message")).unwrap();
+        std::fs::write(
+            source.join("export.json"),
+            serde_json::to_vec(&vec![Thread {
+                id: "thread-1".into(),
+                messages: vec![ChatMessage {
+                    id: "message-1".into(),
+                    text: "Test".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }])
+            .unwrap(),
+        )
+        .unwrap();
+        let destination = root.join("destination.db");
+        let result = import_history_from_path(&source, destination.to_str().unwrap());
+        let store = MessageStore::open(destination.to_str().unwrap()).unwrap();
+        let count = store.messages_for("thread-1", 10).unwrap().len();
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(result.is_err());
+        assert_eq!(
+            count, 0,
+            "an unsupported source must not leave a partially committed import"
+        );
+    }
+
+    #[test]
+    fn unowned_legacy_history_is_not_claimed_by_a_new_account() {
+        let root = std::env::temp_dir().join(format!(
+            "ctdozlite-unowned-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let legacy = MessageStore::open(root.join("zalo_history.db").to_str().unwrap()).unwrap();
+        legacy.conn.execute("INSERT INTO messages(msg_id,thread_id,text) VALUES ('message-a','thread-a','Private')", []).unwrap();
+        drop(legacy);
+        let account = MessageStore::open_account_in(&root, "new-account-b").unwrap();
+        let count: usize = account
+            .conn
+            .query_row("SELECT count(*) FROM messages", [], |row| row.get(0))
+            .unwrap();
+        drop(account);
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn loose_encrypted_file_is_rejected_before_other_exports_are_committed() {
+        let root = std::env::temp_dir().join(format!(
+            "ctdozlite-loose-import-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let source = root.join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(
+            source.join("export.json"),
+            serde_json::to_vec(&vec![Thread {
+                id: "thread-1".into(),
+                messages: vec![ChatMessage {
+                    id: "message-1".into(),
+                    text: "Test".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }])
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(source.join("encrypted.db"), vec![0xff; 4096]).unwrap();
+        let destination = root.join("destination.db");
+        let result = import_history_from_path(&source, destination.to_str().unwrap());
+        let store = MessageStore::open(destination.to_str().unwrap()).unwrap();
+        let count = store.messages_for("thread-1", 10).unwrap().len();
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(result.is_err());
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn concurrent_first_account_opens_import_legacy_history_once() {
+        let root = std::env::temp_dir().join(format!(
+            "ctdozlite-concurrent-import-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let legacy = MessageStore::open(root.join("zalo_history.db").to_str().unwrap()).unwrap();
+        legacy
+            .conn
+            .execute(
+                "INSERT INTO account_store_metadata(key,value) VALUES ('legacy_owner','account-1')",
+                [],
+            )
+            .unwrap();
+        legacy.conn.execute_batch("WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<2000)
+            INSERT INTO messages(msg_id,thread_id,sender_id,sender_name,text,msg_type,ts,is_outgoing,raw_json)
+            SELECT 'message-'||n,'thread-1','user-1','Test','Test','chat.text',n,0,'' FROM ids;").unwrap();
+        drop(legacy);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                let root = root.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    MessageStore::open_account_in(&root, "account-1").map(|store| {
+                        store
+                            .conn
+                            .query_row("SELECT count(*) FROM messages", [], |row| {
+                                row.get::<_, usize>(0)
+                            })
+                            .unwrap()
+                    })
+                })
+            })
+            .collect();
+        let results: Vec<_> = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect();
+        std::fs::remove_dir_all(root).unwrap();
+        for result in results {
+            assert_eq!(result.unwrap(), 2000);
+        }
+    }
 }

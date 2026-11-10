@@ -95,6 +95,19 @@ mod tests {
         assert!(error.to_string().contains("chưa đăng nhập"));
     }
 
+    #[tokio::test]
+    async fn sync_v2_import_checks_local_prerequisites_before_building_http_requests() {
+        let session = Session::new(false, false, false).unwrap();
+        let meta = import_sync_v2_meta(&session, "invalid-url")
+            .await
+            .unwrap_err();
+        assert!(meta.to_string().contains("khóa Sync V2"), "{meta}");
+        let messages = import_sync_v2_messages(&session, "invalid-url", false)
+            .await
+            .unwrap_err();
+        assert!(messages.to_string().contains("metadata"), "{messages}");
+    }
+
     #[test]
     fn cursor_stops_when_page_brought_nothing_older() {
         assert_eq!(next_cursor(&thread_with(&["5", "9"]), "5"), None);

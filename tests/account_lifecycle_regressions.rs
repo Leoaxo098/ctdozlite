@@ -109,6 +109,40 @@ fn switch_claims_legacy_for_current_account_without_overwriting_canonical_histor
 }
 
 #[test]
+fn switch_imports_owned_legacy_without_overwriting_canonical_history() {
+    let root = root();
+    session_file(&root.join("session.json"), "user-a");
+    session_file(&root.join("accounts/user-b.json"), "user-b");
+    for (path, msg_id) in [
+        ("zalo_history.db", "msg-legacy-a"),
+        ("accounts/user-a_history.db", "msg-canonical-a"),
+        ("accounts/user-b_history.db", "msg-canonical-b"),
+    ] {
+        let store = zalo_rust::store::MessageStore::open(root.join(path).to_str().unwrap()).unwrap();
+        store.conn.execute("INSERT INTO messages(msg_id, thread_id, ts, is_outgoing) VALUES (?1, 'thread-1', 1, 0)", [msg_id]).unwrap();
+        if path == "zalo_history.db" {
+            store.conn.execute("INSERT INTO account_store_metadata(key,value) VALUES ('legacy_owner','user-a')", []).unwrap();
+        }
+    }
+    switch_to_account_in(&root, "user-a", "user-b").unwrap();
+    let active: zalo_rust::session::SavedSession =
+        serde_json::from_slice(&std::fs::read(root.join("session.json")).unwrap()).unwrap();
+    assert_eq!(active.login.unwrap().uin, "user-b");
+    let saved: zalo_rust::session::SavedSession =
+        serde_json::from_slice(&std::fs::read(root.join("accounts/user-a.json")).unwrap()).unwrap();
+    assert_eq!(saved.login.unwrap().uin, "user-a");
+    let a = zalo_rust::store::MessageStore::open_account_in(&root, "user-a").unwrap();
+    assert_eq!(a.messages_for("thread-1", 10).unwrap().len(), 2);
+    let b = zalo_rust::store::MessageStore::open_account_in(&root, "user-b").unwrap();
+    let b_messages = b.messages_for("thread-1", 10).unwrap();
+    assert_eq!(b_messages.len(), 1);
+    assert_eq!(b_messages[0].msg_id, "msg-canonical-b");
+    drop(a);
+    drop(b);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn add_account_preparation_keeps_active_session_when_snapshot_fails() {
     let root = root();
     session_file(&root.join("session.json"), "user-a");
