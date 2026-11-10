@@ -79,6 +79,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn late_snapshot_reconciles_queued_replay_before_adding_a_new_event() {
+        let replay = parse_reaction_events(&wire_frame(&["1", "2", "3", "4", "5"])["data"]);
+        let new = parse_reaction_events(&wire_frame(&["6"])["data"]);
+        let mut inbox = ReactionInbox::default();
+        inbox.ingest(&replay, &mut []);
+        inbox.ingest(&new, &mut []);
+        let mut message = crate::chat::ChatMessage {
+            id: "8460448471161".into(),
+            reaction_summaries: parse_reactions(&json!({"reactions":{"0":{"20":10}}})),
+            ..Default::default()
+        };
+        for event in &replay {
+            message
+                .reaction_versions
+                .entry(event.sender_id.clone())
+                .or_default()
+                .cover(event);
+        }
+        let mut loaded = vec![message];
+        inbox.ingest(&[], &mut loaded);
+        assert_eq!(total_count(&loaded[0].reaction_summaries), 11);
+        inbox.ingest(&replay, &mut loaded);
+        inbox.ingest(&new, &mut loaded);
+        assert_eq!(total_count(&loaded[0].reaction_summaries), 11);
+    }
+
     /// Shape captured from the live socket (`cmd=610`): sender is `uidFrom:"0"` (the account itself),
     /// every event has its own `msgId`. Replaying the same frame must never add to the count.
     fn wire_frame(ids: &[&str]) -> Value {

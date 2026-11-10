@@ -925,30 +925,45 @@ impl ReactionInbox {
         messages: &[crate::chat::ChatMessage],
         incoming: &[ReactionEvent],
     ) {
-        let targets: std::collections::HashSet<String> =
+        let mut targets: std::collections::HashSet<String> =
             incoming.iter().filter_map(event_key).collect();
+        targets.extend(self.events.keys().cloned());
         for msg in messages {
             for key in message_keys(msg) {
                 if !targets.contains(&key) || self.bases.contains_key(&key) {
                     continue;
                 }
+                let represented: Vec<_> = msg
+                    .reaction_versions
+                    .values()
+                    .flat_map(|version| version.events.iter().chain(&version.covered_events))
+                    .cloned()
+                    .collect();
                 let (totals, per_sender, _) = self
                     .events
                     .get(&key)
-                    .map(effective_counts)
+                    .map(|events| {
+                        if represented.is_empty() {
+                            // Without persisted identities, keep the legacy stale-snapshot policy.
+                            return effective_counts(events);
+                        }
+                        let covered = events
+                            .iter()
+                            .filter(|(_, event)| {
+                                represented.iter().any(|old| {
+                                    old.sender_id == event.sender_id && same_event(old, event)
+                                })
+                            })
+                            .map(|(id, event)| (id.clone(), event.clone()))
+                            .collect();
+                        effective_counts(&covered)
+                    })
                     .unwrap_or_default();
                 self.bases.insert(
                     key.clone(),
                     init_message_base(&msg.reaction_summaries, &totals, &per_sender),
                 );
-                self.represented.insert(
-                    key,
-                    msg.reaction_versions
-                        .values()
-                        .flat_map(|version| version.events.iter().chain(&version.covered_events))
-                        .cloned()
-                        .collect(),
-                );
+                self.represented.insert(key, represented);
             }
         }
     }
@@ -996,6 +1011,7 @@ impl ReactionInbox {
 
     /// Recompute counts for every loaded message that has events. Returns `true` if any changed.
     pub fn apply_to(&mut self, messages: &mut [crate::chat::ChatMessage]) -> bool {
+        self.observe_loaded(messages, &[]);
         let mut changed = false;
         for msg in messages.iter_mut() {
             let keys = message_keys(msg);
