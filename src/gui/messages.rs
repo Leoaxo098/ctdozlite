@@ -6911,3 +6911,6 @@ pub(super) fn render_reactions(
 
     action
 }
+
+#[path = "../../tests/unit/messages.rs"]
+mod external_tests;

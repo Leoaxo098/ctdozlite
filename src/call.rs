@@ -1419,7 +1419,8 @@ pub fn build_zrtp_group_end_packet(from_uid: u32, token: u32, call_id: u32) -> V
 }
 
 /// Collect all candidate `(rtp_addr, rtcp_addr)` IPv4 relay server pairs from a `401` or `request` payload.
-fn collect_relay_servers(payload: &Value) -> Vec<(String, String)> {
+/// Extract RTP and RTCP relay addresses in response order.
+pub fn collect_relay_servers(payload: &Value) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if let Some(arr) = payload
         .get("servers")
@@ -2110,7 +2111,7 @@ pub fn build_pure_rust_invite_fields_with_probe(
         "srtcp": 0,
         "srtpMode": 0,
         "supportCallBusy": 1,
-        "supportHevcDecode": 0,
+        "supportHevcDecode": 0, // The bundled codec decodes H.264 only.
         "tpType": 0,
         "video": {
             "codec": [
@@ -2184,7 +2185,7 @@ pub fn build_callee_extend_data(
         "srtcp": 0,
         "srtpMode": 0,
         "supportCallBusy": 1,
-        "supportHevcDecode": 0,
+        "supportHevcDecode": 0, // The bundled codec decodes H.264 only.
         "tpType": 0,
         "video": {
             "codec": [
@@ -2242,6 +2243,7 @@ impl CallBridge {
 
         tokio::spawn(async move {
             while let Some(cmd) = cmd_rx.recv().await {
+                let gui_tx = gui_tx.scoped();
                 match cmd {
                     CallEngineCmd::MakeCall {
                         partner_id,
@@ -3207,7 +3209,7 @@ impl CallBridge {
                                     } else {
                                         crate::media::set_group_srtp_key(None, false);
                                     }
-                                    match crate::media::MediaHandle::start_with_sockets(
+                                    match crate::media::MediaHandle::start_with_sockets_and_camera_state(
                                         st.rtp_ip.clone(),
                                         st.rtcp_ip.clone(),
                                         st.from_uid_u32,
@@ -3218,6 +3220,7 @@ impl CallBridge {
                                         st.udp_rtcp_sock.clone(),
                                         0,
                                         st.is_video,
+                                        st.is_video && !cam_start_off,
                                         Some(gui_tx_clone.clone()),
                                         Some(ctx_clone.clone()),
                                     ) {

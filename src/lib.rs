@@ -15,6 +15,8 @@ pub mod history_sync;
 pub mod logger;
 pub mod login;
 pub mod media;
+/// Native camera capture, bounded H.264 transport, and bundled video codecs.
+pub mod video;
 pub mod message_model;
 /// Exact quoted-message references in loaded conversations.
 pub mod message_navigation;
@@ -48,6 +50,11 @@ pub mod updater;
 pub mod scheduler;
 /// Local HTTP REST API, MCP JSON-RPC 2.0 server, and auto-reply rules (#35).
 pub mod agent;
+#[doc = "Local HTTP REST API, Model Context Protocol (MCP) JSON-RPC 2.0 server, and Auto-Reply rules (#35)."]
+#[doc = ""]
+#[doc = "Enables third-party tools, automation scripts, and AI agents (Claude Desktop, Cursor, MCP clients)"]
+#[doc = "to query threads/messages, search local history, send or schedule messages, configure auto-reply"]
+#[doc = "rules, and export/sync conversation data over `127.0.0.1` or `stdio`."]
 pub mod api_mcp;
 pub mod auth;
 pub mod llm;

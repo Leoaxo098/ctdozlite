@@ -6,6 +6,20 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+mod formatting;
+use self::formatting::{account_label, parse_xdg_download_dir};
+
+/// Validate an account ID before using it as an app-owned file name.
+///
+/// # Errors
+/// Rejects empty IDs and characters that can escape or alter an account path.
+pub fn validate_uin(uin: &str) -> Result<()> {
+    if !is_safe_uin(uin) {
+        anyhow::bail!("Mã tài khoản không hợp lệ");
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AccountProfile {
     pub uin: String,
@@ -29,23 +43,6 @@ impl AccountProfile {
             format!("ID: {}", self.uin)
         }
     }
-}
-
-/// Label shown for an account that has neither a profile name nor a phone number.
-const UNNAMED_ACCOUNT_LABEL: &str = "Tài khoản Zalo";
-
-/// Pick the label of a saved account: profile name, else phone number, else a generic
-/// label. A name that merely repeats the account id counts as missing.
-fn account_label(uin: &str, display_name: &str, phone: &str) -> String {
-    let name = display_name.trim();
-    if !name.is_empty() && name != uin {
-        return name.to_string();
-    }
-    let phone = phone.trim();
-    if !phone.is_empty() {
-        return phone.to_string();
-    }
-    UNNAMED_ACCOUNT_LABEL.to_string()
 }
 
 pub fn accounts_dir() -> PathBuf {
@@ -257,31 +254,6 @@ pub fn os_downloads_dir() -> PathBuf {
     }
 }
 
-/// Extract `XDG_DOWNLOAD_DIR` from a `user-dirs.dirs` file. The spec only allows `$HOME/...`
-/// or absolute paths; a value equal to `$HOME` itself means "disabled" and is ignored.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn parse_xdg_download_dir(contents: &str, home: &Path) -> Option<PathBuf> {
-    let value = contents
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.starts_with('#'))
-        .find_map(|l| l.strip_prefix("XDG_DOWNLOAD_DIR="))?
-        .trim()
-        .trim_matches('"');
-    let path = if let Some(rest) = value.strip_prefix("$HOME") {
-        let rest = rest.trim_start_matches('/');
-        if rest.is_empty() {
-            return None;
-        }
-        home.join(rest)
-    } else if value.starts_with('/') {
-        PathBuf::from(value)
-    } else {
-        return None;
-    };
-    Some(path)
-}
-
 /// Folder that receives files downloaded by `uin`, nested under the user's download root
 /// so attachments of different accounts never mix.
 pub fn account_download_dir(base: &Path, uin: &str) -> PathBuf {
@@ -462,45 +434,25 @@ fn any_account_history_db_exists(dir: &Path) -> bool {
 /// Save the live `session.json` under `data_dir` into `accounts/<uin>.json` without acquiring
 /// [`CREDENTIAL_WIPE_LOCK`]; callers must already hold it.
 fn save_current_account_snapshot_unlocked(data_dir: &Path, uin: &str) -> Result<()> {
-    if !is_safe_uin(uin) {
-        return Ok(());
-    }
+    validate_uin(uin)?;
+    let session = read_owned_session(&data_dir.join("session.json"), uin)?;
     let dir = accounts_dir_in(data_dir);
     std::fs::create_dir_all(&dir)?;
-
-    let live = data_dir.join("session.json");
-    if let Ok(text) = std::fs::read_to_string(&live) {
-        let owner = serde_json::from_str::<serde_json::Value>(&text)
-            .ok()
-            .and_then(|v| {
-                v.pointer("/login/uin")
-                    .and_then(|u| u.as_str())
-                    .map(str::to_string)
-            });
-        if owner.as_deref() == Some(uin) {
-            crate::data_dir::write_private_atomic(
-                &session_snapshot_path_in(data_dir, uin),
-                text.as_bytes(),
-            )?;
-        }
-    }
 
     // One-time migration when upgrading from legacy single-account (`zalo_history.db` in root)
     // before any `accounts/*_history.db` exists at all.
     let acc_db = dir.join(format!("{uin}_history.db"));
-    if !acc_db.exists() && !any_account_history_db_exists(&dir) {
-        let legacy_db = data_dir.join("zalo_history.db");
-        if legacy_db.exists() {
-            let _ = std::fs::copy(&legacy_db, &acc_db);
-        }
+    let first_account = !acc_db.exists() && !any_account_history_db_exists(&dir);
+    crate::store::MessageStore::open_account_in(data_dir, uin)?;
+    if first_account {
         let acc_threads = threads_snapshot_path_in(data_dir, uin);
         let legacy_threads = data_dir.join("threads_cache.json");
-        if !acc_threads.exists() && legacy_threads.exists() {
-            let _ = std::fs::copy(&legacy_threads, &acc_threads);
+        if !acc_threads.exists() && legacy_threads.is_file() {
+            std::fs::copy(&legacy_threads, &acc_threads)?;
+            remove_file_if_exists(&legacy_threads)?;
         }
-        remove_legacy_shared_caches_in(data_dir);
     }
-    Ok(())
+    crate::data_dir::write_private_atomic(&session_snapshot_path_in(data_dir, uin), &session)
 }
 
 /// Save the current session into `accounts/<uin>.json` (only if `session.json` belongs to `uin`).
@@ -509,6 +461,10 @@ fn save_current_account_snapshot_unlocked(data_dir: &Path, uin: &str) -> Result<
 /// `accounts/<uin>_threads.json` — never copy root `zalo_history.db` or `threads_cache.json`
 /// over per-account files (except one-time migration from legacy single-account root storage
 /// when zero `accounts/*_history.db` existed before).
+/// Preserve the active session while keeping history in its canonical account database.
+///
+/// # Errors
+/// Returns an error for an invalid account, session ownership mismatch, or persistence failure.
 pub fn save_current_account_snapshot(uin: &str) -> Result<()> {
     let _wipe_guard = lock_credential_wipe();
     save_current_account_snapshot_unlocked(Path::new("."), uin)
@@ -560,40 +516,116 @@ pub fn sync_background_account_snapshot(uin: &str, epoch_at_read: u64) -> Result
     )
 }
 
+
+fn read_owned_session(path: &Path, uin: &str) -> Result<Vec<u8>> {
+    let bytes = std::fs::read(path)?;
+    let saved: crate::session::SavedSession = serde_json::from_slice(&bytes)
+        .map_err(|_| anyhow::anyhow!("Dữ liệu phiên tài khoản không hợp lệ"))?;
+    if saved.login.as_ref().map(|login| login.uin.as_str()) != Some(uin) {
+        anyhow::bail!("Phiên không thuộc tài khoản đã chọn");
+    }
+    Ok(bytes)
+}
+
+fn save_current_account_snapshot_in(root: &Path, uin: &str) -> Result<()> {
+    save_current_account_snapshot_unlocked(root, uin)
+}
+
+/// Historical switch sequence (the legacy database is now retained as an owned migration source):
 /// Switch to a target account:
 /// 1. Saves current account's `session.json` snapshot (if `session.json` matches `current_uin`)
 /// 2. Removes stale root `threads_cache.json` / `zalo_history.db` so accounts stay strictly isolated
 /// 3. Restores `accounts/<target_uin>.json` into `session.json`
+/// Validate the target session before preserving or replacing the active session.
+///
+/// # Errors
+/// Returns an error if either session is invalid or persistence fails.
 pub fn switch_to_account(current_uin: &str, target_uin: &str) -> Result<()> {
-    if !is_safe_uin(target_uin) {
-        anyhow::bail!("Target UIN không hợp lệ");
-    }
-    if is_safe_uin(current_uin) {
-        let _ = save_current_account_snapshot(current_uin);
-    }
-    remove_legacy_shared_caches();
-
-    let target_session = session_snapshot_path(target_uin);
-    if !target_session.exists() {
-        anyhow::bail!("Không tìm thấy dữ liệu phiên của tài khoản {target_uin}");
-    }
-    let text = std::fs::read_to_string(&target_session)?;
-    crate::data_dir::write_private_atomic(Path::new("session.json"), text.as_bytes())?;
+    switch_to_account_in(Path::new("."), current_uin, target_uin)?;
     set_active_uin(target_uin);
     Ok(())
 }
 
+/// Switch accounts below an explicit application root, keeping history files isolated.
+///
+/// # Errors
+/// Returns an error before replacing the active session if target validation or snapshotting fails.
+pub fn switch_to_account_in(root: &Path, current_uin: &str, target_uin: &str) -> Result<()> {
+    let _wipe_guard = lock_credential_wipe();
+    validate_uin(target_uin)?;
+    let target = read_owned_session(
+        &root.join(format!("accounts/{target_uin}.json")),
+        target_uin,
+    )?;
+    if !current_uin.is_empty() {
+        save_current_account_snapshot_in(root, current_uin)?;
+    }
+    // Canonical databases and caches stay in accounts/; never copy live SQLite files.
+    remove_if_exists(&root.join("threads_cache.json"))?;
+    crate::data_dir::write_private_atomic(&root.join("session.json"), &target)
+}
+
+/// Save the current account before removing its active session for another login.
+///
+/// # Errors
+/// Returns an error if the snapshot or active-session removal fails.
+pub fn prepare_add_account_in(root: &Path, uin: &str) -> Result<()> {
+    let _wipe_guard = lock_credential_wipe();
+    save_current_account_snapshot_unlocked(root, uin)?;
+    remove_if_exists(&root.join("session.json"))
+}
+
+/// Remove the active and saved session on explicit logout, retaining account history.
+///
+/// # Errors
+/// Returns an error if a session cannot be removed or the account ID is invalid.
+pub fn logout_account(uin: &str) -> Result<()> {
+    logout_account_in(Path::new("."), uin)
+}
+
+/// Remove account credentials below an explicit application root while preserving history.
+///
+/// # Errors
+/// Returns an error if a session cannot be removed or the account ID is invalid.
+pub fn logout_account_in(root: &Path, uin: &str) -> Result<()> {
+    let _wipe_guard = lock_credential_wipe();
+    if !uin.is_empty() {
+        validate_uin(uin)?;
+    }
+    CREDENTIAL_WIPE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if !uin.is_empty() {
+        remove_if_exists(&root.join(format!("accounts/{uin}.json")))?;
+    }
+    remove_if_exists(&root.join("session.json"))
+}
+
+fn remove_if_exists(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Delete a saved account and all of its isolated history/cache/sync files from `accounts/`
 pub fn delete_saved_account(uin: &str) -> Result<()> {
-    if !is_safe_uin(uin) {
-        return Ok(());
+    delete_saved_account_in(Path::new("."), uin)
+}
+
+/// Delete one saved account below an explicit application root.
+///
+/// # Errors
+/// Returns an error for an invalid ID or a failed file removal.
+pub fn delete_saved_account_in(root: &Path, uin: &str) -> Result<()> {
+    validate_uin(uin)?;
+    let _wipe_guard = lock_credential_wipe();
+    let dir = accounts_dir_in(root);
+    for suffix in [".json", "_threads.json", "_history.db", "_history.db-wal", "_history.db-shm"] {
+        remove_file_if_exists(&dir.join(format!("{uin}{suffix}")))?;
     }
-    let dir = accounts_dir();
-    let _ = std::fs::remove_file(dir.join(format!("{uin}.json")));
-    let _ = std::fs::remove_file(dir.join(format!("{uin}_threads.json")));
-    let _ = std::fs::remove_file(dir.join(format!("{uin}_history.db")));
-    let _ = std::fs::remove_file(dir.join(format!("{uin}_history.db-wal")));
-    let _ = std::fs::remove_file(dir.join(format!("{uin}_history.db-shm")));
-    let _ = std::fs::remove_dir_all(account_dir(uin));
-    Ok(())
+    match std::fs::remove_dir_all(dir.join(uin)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }

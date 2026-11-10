@@ -22,6 +22,7 @@ use crate::qr::QrLogin;
 use crate::session::Session;
 
 mod app_lock_ui;
+mod accounts;
 pub(crate) mod attachments;
 mod color_emoji;
 pub(crate) mod messages;
@@ -53,6 +54,14 @@ pub use worker::{
     write_app_settings, SettingsRequest,
 };
 use worker::*;
+
+/// Queue native device discovery when the GUI worker is available.
+/// Returns false when no worker is running or its command receiver has closed.
+pub(crate) fn request_media_device_refresh() -> bool {
+    WORKER_TX
+        .get()
+        .is_some_and(|tx| tx.send(WorkerCmd::RefreshMediaDevices).is_ok())
+}
 
 fn merge_sent_message(thread: &mut Thread, message: ChatMessage) {
     crate::chat::merge_sent_message(thread, message);
@@ -692,6 +701,12 @@ fn find_reaction_target<'a>(
     None
 }
 pub enum GuiEvent {
+    /// Account-bound completion; queued results are checked again when consumed.
+    AccountScoped {
+        epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        generation: u64,
+        event: Box<GuiEvent>,
+    },
     /// Terminal response for a Settings authorization action.
     NotificationAuthorization {
         request_id: u64,
@@ -745,6 +760,17 @@ pub enum GuiEvent {
     StickerImageReady {
         key: String,
         image: egui::ColorImage,
+    },
+    /// One wake-up for all pending native video frames.
+    VideoFramesReady(std::sync::Arc<VideoFrameMailbox>),
+    /// Terminal result of asynchronous microphone and camera discovery.
+    MediaDevicesRefreshed {
+        error: Option<String>,
+    },
+    /// Terminal account discovery/deletion result containing profile metadata only.
+    SavedAccountsLoaded {
+        request_id: u64,
+        result: Result<(Vec<crate::account_manager::AccountProfile>, bool), String>,
     },
     StickerImageFailed {
         key: String,
@@ -958,6 +984,7 @@ pub enum GuiEvent {
         err: String,
     },
     LoggedOut,
+    AddAccountPrepared { result: Result<(), String> },
     HistoryReachedStart(String),
     /// An account that is signed in but not shown received new messages.
     BackgroundAccountActivity(crate::background_accounts::BackgroundActivity),
@@ -1526,19 +1553,222 @@ const CHAT_RENDER_STEP: usize = 150;
 pub struct GuiTx {
     tx: Sender<GuiEvent>,
     ctx: egui::Context,
+    epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    generation: Option<u64>,
+    video_frames: std::sync::Arc<VideoFrameMailbox>,
+}
+
+/// Bounded latest-frame storage shared by the media producers and UI.
+#[derive(Default)]
+pub struct VideoFrameMailbox {
+    // A short lock couples frame replacement and its single notification latch.
+    state: std::sync::Mutex<VideoFrameState>,
+}
+
+#[derive(Default)]
+struct VideoFrameState {
+    generation: u64,
+    active: bool,
+    notification_pending: bool,
+    clear_textures: bool,
+    frames: HashMap<String, egui::ColorImage>,
+    removed: HashSet<String>,
+}
+
+fn is_call_video_key(key: &str) -> bool {
+    matches!(
+        key,
+        "call_local_video"
+            | "call_remote_video"
+            | "call_remote_video_1"
+            | "call_remote_video_2"
+            | "call_remote_video_3"
+            | "call_remote_video_4"
+            | "call_remote_video_5"
+    )
+}
+
+impl VideoFrameMailbox {
+    fn take(&self) -> (bool, HashMap<String, egui::ColorImage>, HashSet<String>) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.notification_pending = false;
+        let clear = std::mem::take(&mut state.clear_textures);
+        (
+            clear,
+            std::mem::take(&mut state.frames),
+            std::mem::take(&mut state.removed),
+        )
+    }
 }
 
 impl GuiTx {
     pub fn new(tx: Sender<GuiEvent>, ctx: egui::Context) -> Self {
-        Self { tx, ctx }
+        Self {
+            tx,
+            ctx,
+            epoch: Default::default(),
+            generation: None,
+            video_frames: Default::default(),
+        }
+    }
+
+    /// Bind a task's completions to the account active when it starts.
+    pub(crate) fn scoped(&self) -> Self {
+        let mut scoped = self.clone();
+        scoped.generation = Some(self.epoch.load(std::sync::atomic::Ordering::SeqCst));
+        scoped
+    }
+
+    /// Invalidate all tasks and queued events belonging to the previous account.
+    fn advance_account(&self) -> Self {
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.reset_video_generation(None);
+        self.scoped()
+    }
+
+    /// Whether this sender still belongs to the active account.
+    pub(crate) fn is_current(&self) -> bool {
+        self.generation.is_none_or(|generation| {
+            generation == self.epoch.load(std::sync::atomic::Ordering::SeqCst)
+        })
+    }
+
+    /// Start a call's frame lifetime; all its local and remote producers share this token.
+    /// Returns zero when the sender belongs to a previous account.
+    pub fn begin_video_generation(&self) -> u64 {
+        let mut state = self
+            .video_frames
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !self.is_current() {
+            return 0;
+        }
+        state.generation = state.generation.wrapping_add(1).max(1);
+        state.active = true;
+        state.frames.clear();
+        state.removed.clear();
+        state.clear_textures = true;
+        let generation = state.generation;
+        self.notify_video_frames(&mut state);
+        generation
+    }
+
+    /// Replace a stream's latest frame without buffering one event per frame.
+    /// Returns false for an obsolete account/call, unknown stream, or failed wake-up.
+    pub fn send_video_frame(&self, generation: u64, key: &str, image: egui::ColorImage) -> bool {
+        if !is_call_video_key(key) {
+            return false;
+        }
+        let mut state = self
+            .video_frames
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !self.is_current() || !state.active || generation != state.generation {
+            return false;
+        }
+        state.removed.remove(key);
+        state.frames.insert(key.to_owned(), image);
+        self.notify_video_frames(&mut state)
+    }
+
+    /// Remove a stream texture through the same bounded, generation-checked mailbox.
+    /// Returns false when the stream or generation is obsolete or a wake-up fails.
+    pub fn clear_video_frame(&self, generation: u64, key: &str) -> bool {
+        if !is_call_video_key(key) {
+            return false;
+        }
+        let mut state = self
+            .video_frames
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !self.is_current() || !state.active || generation != state.generation {
+            return false;
+        }
+        state.frames.remove(key);
+        state.removed.insert(key.to_owned());
+        self.notify_video_frames(&mut state)
+    }
+
+    /// Stop this call's frame lifetime; an older call cannot invalidate a newer one.
+    pub fn end_video_generation(&self, generation: u64) {
+        if self.is_current() {
+            self.reset_video_generation(Some(generation));
+        }
+    }
+
+    fn reset_video_generation(&self, generation: Option<u64>) {
+        let mut state = self
+            .video_frames
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if generation.is_some() && !self.is_current() {
+            return;
+        }
+        if generation.is_some_and(|generation| generation != state.generation) {
+            return;
+        }
+        if !state.active && state.frames.is_empty() && !state.clear_textures {
+            return;
+        }
+        state.active = false;
+        state.frames.clear();
+        state.removed.clear();
+        state.clear_textures = true;
+        self.notify_video_frames(&mut state);
+    }
+
+    fn notify_video_frames(&self, state: &mut VideoFrameState) -> bool {
+        if state.notification_pending {
+            return true;
+        }
+        // This account-independent wake only drains the current mailbox. Old producers
+        // are rejected before insertion, so an account switch cannot strand its latch.
+        if self
+            .tx
+            .send(GuiEvent::VideoFramesReady(self.video_frames.clone()))
+            .is_err()
+        {
+            state.frames.clear();
+            state.removed.clear();
+            return false;
+        }
+        state.notification_pending = true;
+        self.ctx.request_repaint();
+        true
     }
 
     /// Same contract as `Sender::send` (callers already `let _ =` it), plus the wake-up.
     #[allow(clippy::result_large_err)]
     pub fn send(&self, ev: GuiEvent) -> Result<(), std::sync::mpsc::SendError<GuiEvent>> {
+        let ev = if let Some(generation) = self.generation {
+            GuiEvent::AccountScoped {
+                epoch: self.epoch.clone(),
+                generation,
+                event: Box::new(ev),
+            }
+        } else {
+            ev
+        };
         let res = self.tx.send(ev);
         self.ctx.request_repaint();
         res
+    }
+}
+
+impl GuiEvent {
+    pub(crate) fn for_current_account(self) -> Option<Self> {
+        match self {
+            Self::AccountScoped {
+                epoch,
+                generation,
+                event,
+            } => (epoch.load(std::sync::atomic::Ordering::SeqCst) == generation).then(|| *event),
+            event => Some(event),
+        }
     }
 }
 
@@ -1877,6 +2107,7 @@ pub struct ZaloGuiApp {
     pub(crate) send_hd_original: bool,
     pub(crate) typing_map: HashMap<String, (String, std::time::Instant)>,
     active_call: Option<ActiveCallOverlay>,
+    media_devices_ready: bool,
     image_viewer: Option<ImageViewerModal>,
     pub(crate) video_player: Option<VideoPlayerModal>,
 
@@ -2005,7 +2236,7 @@ pub struct ZaloGuiApp {
     script_code_draft: String,
     script_output: String,
     /// Pending confirmation before permanently deleting a thread (`(idx, tid, name, is_group, last_msg_id)`).
-    pending_delete_thread: Option<(usize, String, String, bool, String)>,
+    pending_delete_thread: Option<(String, String, bool, String)>,
     /// Pending confirmation before leaving a group (`(idx, group_id, group_name)`).
     pub(crate) pending_leave_group: Option<(usize, String, String)>,
     /// Group poll cards (session-only), keyed by poll id.
@@ -2031,6 +2262,7 @@ pub struct ZaloGuiApp {
     settings_modal_open: bool,
     settings_tab: SettingsTab,
     storage_media_expanded: bool,
+    saved_accounts: accounts::SavedAccountsState,
     notification_authorization: crate::native_notifications::AuthorizationState,
     settings: AppSettings,
     update_checking: bool,
@@ -2307,6 +2539,7 @@ impl ZaloGuiApp {
             send_hd_original: true,
             typing_map: HashMap::new(),
             active_call: None,
+            media_devices_ready: false,
             image_viewer: None,
             video_player: None,
             status_msg: "Trực tuyến · Sẵn sàng".into(),
@@ -2427,6 +2660,7 @@ impl ZaloGuiApp {
             settings_modal_open: false,
             settings_tab: SettingsTab::General,
             storage_media_expanded: false,
+            saved_accounts: Default::default(),
             notification_authorization: Default::default(),
             settings: loaded_settings,
             update_checking: false,
@@ -2466,8 +2700,7 @@ impl ZaloGuiApp {
             schedule_modal_open: false,
             schedule_custom_input: String::new(),
             schedule_editing_id: None,
-            scheduled_items: crate::scheduler::list_pending_scheduled(&startup_sched_db, None)
-                .unwrap_or_default(),
+            scheduled_items: Vec::new(),
             phone_sync_progress: 0.0,
             phone_sync_status: String::new(),
             saved_modal_open: false,
@@ -2533,10 +2766,7 @@ impl ZaloGuiApp {
         }
 
         app.publish_known_threads();
-        let gui_tx = GuiTx {
-            tx,
-            ctx: cc.egui_ctx.clone(),
-        };
+        let gui_tx = GuiTx::new(tx, cc.egui_ctx.clone());
         #[cfg(windows)]
         worker::start_settings_writer(&gui_tx);
         spawn_session_worker(session, gui_tx, cc.egui_ctx.clone());
@@ -3639,6 +3869,9 @@ impl ZaloGuiApp {
             |last_fail| last_fail.elapsed(),
         );
         while let Ok(event) = self.event_rx.try_recv() {
+            let Some(event) = event.for_current_account() else {
+                continue;
+            };
             #[cfg(windows)]
             if self.windows_quit_deadline_secs.is_some()
                 && !matches!(&event, GuiEvent::SettingsSaveFailed | GuiEvent::SettingsFlushed)
@@ -3647,6 +3880,7 @@ impl ZaloGuiApp {
             }
             let live_delivery = matches!(&event, GuiEvent::LiveThreadsUpdated(_));
             match event {
+                GuiEvent::AccountScoped { .. } => continue,
                 GuiEvent::NotificationAuthorization { request_id, result } => {
                     self.notification_authorization.finish(request_id, result);
                 }
@@ -3686,6 +3920,7 @@ impl ZaloGuiApp {
                     // Refresh (đã login ĐÚNG cùng tài khoản) thì merge, KHÔNG clear —
                     // đổi sang tài khoản khác PHẢI clear sạch state cũ (#119).
                     let is_refresh = self.is_logged_in && self.user_uin == uin;
+                    self.saved_accounts.invalidate();
                     self.is_logged_in = true;
                     self.has_saved_credentials_cached = true;
                     self.pending_add_account_uin = None;
@@ -4224,7 +4459,50 @@ impl ZaloGuiApp {
                 GuiEvent::BackgroundAccountActivity(activity) => {
                     self.handle_background_account_activity(activity);
                 }
+                GuiEvent::AddAccountPrepared { result } => {
+                    if self.pending_add_account_uin.is_none() {
+                        continue;
+                    }
+                    match result {
+                        Ok(()) => {
+                            self.saved_accounts.invalidate();
+                            self.active_call = None;
+                            self.pending_delete_thread = None;
+                            self.pending_leave_group = None;
+                            self.reset_session_ui_after_logout();
+                            self.has_saved_credentials_cached = true;
+                            self.qr_texture = None;
+                            self.login_tab = LoginTab::QrCode;
+                            self.login_in_progress = true;
+                            self.login_status_msg.clear();
+                            self.phone_input.clear();
+                            self.password_input.clear();
+                            self.qr_status = "Đang xin mã QR mới…".into();
+                            self.status_msg = "Đang xin mã QR đăng nhập tài khoản mới…".into();
+                            if let Some(tx) = WORKER_TX.get() {
+                                if tx.send(WorkerCmd::RequestQr).is_err() {
+                                    self.login_in_progress = false;
+                                    self.login_status_msg = "Không thể yêu cầu mã QR.".into();
+                                }
+                            } else {
+                                self.login_in_progress = false;
+                                self.login_status_msg = "Không thể yêu cầu mã QR.".into();
+                            }
+                        }
+                        Err(error) => {
+                            // Without a snapshot the current account could not be restored afterwards.
+                            self.pending_add_account_uin = None;
+                            self.status_msg = "Không thể lưu phiên tài khoản.".into();
+                            self.show_toast(format!("⚠️ Không lưu được phiên hiện tại: {error}"));
+                        }
+                    }
+                }
                 GuiEvent::LoggedOut => {
+                    self.saved_accounts.invalidate();
+                    self.active_call = None;
+                    self.pending_delete_thread = None;
+                    self.pending_leave_group = None;
+                    // Group workspace caches belong to the signed-out account.
                     self.reset_session_ui_after_logout();
                     self.refresh_saved_credentials_cache();
                 }
@@ -4234,9 +4512,9 @@ impl ZaloGuiApp {
                     avatar,
                     threads,
                 } => {
-                    // Worker đã snapshot DB acc cũ trước khi switch — flush pending
-                    // ở đây phòng trường hợp GUI còn draft treo chưa kịp lưu.
+                    // Flush any remaining drafts before changing the UI's account ID.
                     self.flush_group_note_pending();
+                    self.saved_accounts.invalidate();
                     self.is_logged_in = true;
                     self.has_saved_credentials_cached = true;
                     self.pending_add_account_uin = None;
@@ -4252,9 +4530,16 @@ impl ZaloGuiApp {
                     self.user_name = name.clone();
                     self.user_avatar = avatar;
                     self.threads = threads;
-                    // Acc mới mang vanish policy riêng — rebuild watch để sweep
-                    // thread khôi phục từ SQLite, không giữ watch của acc cũ (#875).
+                    // Rebuild the vanish watch from the restored account's threads (#875).
                     self.refresh_vanish_watch();
+                    self.active_call = None;
+                    self.refresh_scheduled_items();
+                    self.reaction_inbox = Default::default();
+                    self.incoming_popup = None;
+                    self.phone_sync_progress = 0.0;
+                    self.phone_sync_status.clear();
+                    self.pending_delete_thread = None;
+                    self.pending_leave_group = None;
                     self.selected_thread_index = 0;
                     self.status_msg = format!("Đã chuyển sang tài khoản {name}");
                     self.history_reached_start.clear();
@@ -4468,9 +4753,13 @@ impl ZaloGuiApp {
                                 ..Default::default()
                             });
                         }
+                        let thread = self.threads.iter_mut().find(|t| t.id == thread_id);
+                        if let Some(t) = &thread {
+                            self.reaction_inbox.observe_loaded(&t.messages, &clear_evs);
+                        }
                         self.reaction_inbox.record_new(&clear_evs);
                         let mut changed = false;
-                        if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                        if let Some(t) = thread {
                             changed |= self.reaction_inbox.apply_to(&mut t.messages);
                             for m in t.messages.iter_mut() {
                                 if (!msg_id.is_empty() && m.id == msg_id)
@@ -4501,6 +4790,10 @@ impl ZaloGuiApp {
                     // accepted subset so repeats never double-count (#473, #1773).
                     let total = events.len();
                     let pending_before = self.reaction_inbox.pending_len();
+                    for thread in &self.threads {
+                        self.reaction_inbox
+                            .observe_loaded(&thread.messages, &events);
+                    }
                     let accepted = self.reaction_inbox.record_new(&events);
                     let mut changed = false;
                     for t in self.threads.iter_mut() {
@@ -4936,6 +5229,50 @@ impl ZaloGuiApp {
                         self.upload_decoded_texture(ctx, key, image);
                     } else {
                         push_pending_texture_upload(&mut self.pending_texture_uploads, key, image);
+                    }
+                }
+                GuiEvent::VideoFramesReady(mailbox) => {
+                    let (clear, frames, removed) = mailbox.take();
+                    if clear {
+                        self.sticker_textures
+                            .retain(|key, _| !is_call_video_key(key));
+                    }
+                    for key in removed {
+                        self.sticker_textures.remove(&key);
+                    }
+                    for (key, image) in frames {
+                        if let Some(texture) = self.sticker_textures.get_mut(&key) {
+                            texture.set(image, TextureOptions::LINEAR);
+                        } else {
+                            let texture = ctx.load_texture(&key, image, TextureOptions::LINEAR);
+                            self.sticker_textures.insert(key, texture);
+                        }
+                    }
+                }
+                GuiEvent::MediaDevicesRefreshed { error } => {
+                    self.media_devices_ready = true;
+                    if let Some(error) = error {
+                        self.show_toast(format!("Không thể quét thiết bị âm thanh/video: {error}"));
+                    }
+                    ctx.request_repaint();
+                }
+                GuiEvent::SavedAccountsLoaded { request_id, result } => {
+                    let deleting = self.saved_accounts.deleting();
+                    match result {
+                        Ok((profiles, has_credentials)) => {
+                            if self.saved_accounts.finish(request_id, Ok(profiles.clone())) {
+                                self.account_menu_accounts = profiles;
+                                self.has_saved_credentials_cached = self.is_logged_in || has_credentials;
+                                if deleting {
+                                    self.show_toast("Đã xóa tài khoản đã lưu khỏi thiết bị");
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            if self.saved_accounts.finish(request_id, Err(error.clone())) && deleting {
+                                self.show_toast(format!("⚠️ {error}"));
+                            }
+                        }
                     }
                 }
                 GuiEvent::StickerImageFailed { key } => {
@@ -5866,6 +6203,7 @@ impl ZaloGuiApp {
                     }
                 }
                 GuiEvent::ForgotLockSignedOut => {
+                    self.saved_accounts.invalidate();
                     self.reset_session_ui_after_logout();
                     self.pending_add_account_uin = None;
                     self.qr_texture = None;
@@ -7389,10 +7727,11 @@ impl ZaloGuiApp {
 
     /// Reload the saved accounts shown in the account menu.
     pub(crate) fn refresh_account_menu_accounts(&mut self) {
-        self.account_menu_accounts = crate::account_manager::list_saved_accounts(&self.user_uin);
-        self.has_saved_credentials_cached = self.is_logged_in
-            || !self.account_menu_accounts.is_empty()
-            || crate::account_manager::has_any_saved_credentials();
+        if self.saved_accounts.deleting() {
+            return;
+        }
+        self.saved_accounts.invalidate();
+        self.request_saved_accounts(None);
     }
 
     /// Switch the UI to another saved account without scanning a QR code again.
@@ -7407,37 +7746,25 @@ impl ZaloGuiApp {
 
     /// Open the login screen to sign in one more account while keeping the current one.
     pub(crate) fn begin_add_account(&mut self) {
-        self.flush_group_note_pending();
-        if let Err(e) = crate::account_manager::save_current_account_snapshot(&self.user_uin) {
-            // Without a snapshot the current account could not be restored afterwards.
-            self.show_toast(format!("⚠️ Không lưu được phiên hiện tại: {e}"));
-            self.pending_add_account_uin = None;
+        if self.user_uin.is_empty() || self.pending_add_account_uin.is_some() {
             return;
         }
-        self.has_saved_credentials_cached = true;
+        let Some(tx) = WORKER_TX.get() else {
+            self.show_toast("Không thể lưu phiên tài khoản.");
+            return;
+        };
+        self.flush_group_note_pending();
         // Remember the current account so "Thoát thêm tài khoản" can return to it. No
         // Logout is sent (#103): `RequestQr` signs the worker session out in memory only,
         // and the saved snapshot keeps the account listening in the background.
-        if !self.user_uin.is_empty() {
-            self.pending_add_account_uin = Some(self.user_uin.clone());
-        }
-        self.is_logged_in = false;
-        self.user_name.clear();
-        self.user_uin.clear();
-        crate::account_manager::set_active_uin("");
-        self.threads.clear();
-        self.selected_thread_index = 0;
-        self.clear_pending_texture_uploads();
-        self.qr_texture = None;
-        self.login_tab = LoginTab::QrCode;
-        self.login_in_progress = true;
-        self.login_status_msg.clear();
-        self.phone_input.clear();
-        self.password_input.clear();
-        self.qr_status = "Đang xin mã QR mới…".into();
-        self.status_msg = "Đang xin mã QR đăng nhập tài khoản mới…".into();
-        if let Some(tx) = WORKER_TX.get() {
-            let _ = tx.send(WorkerCmd::RequestQr);
+        // Keep the previous account available for "Thoát thêm tài khoản" and
+        // background listening while the worker opens another login.
+        self.pending_add_account_uin = Some(self.user_uin.clone());
+        self.status_msg = "Đang lưu phiên tài khoản…".into();
+        if tx.send(WorkerCmd::BeginAddAccount).is_err() {
+            self.pending_add_account_uin = None;
+            self.status_msg = "Không thể lưu phiên tài khoản.".into();
+            self.show_toast("Không thể lưu phiên tài khoản.");
         }
     }
 
@@ -7986,3 +8313,6 @@ pub fn windows_close_action(quit: bool, close_to_tray: bool, active_call: bool) 
         WindowsCloseAction::Park
     }
 }
+
+#[path = "../tests/unit/gui.rs"]
+mod external_tests;
