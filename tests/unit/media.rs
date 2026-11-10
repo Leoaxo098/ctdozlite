@@ -8,6 +8,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn device_refresh_completion_allows_the_next_enumeration_to_start() {
+        let enumeration = Mutex::new(());
+        let pending = AtomicBool::new(true);
+        finish_device_refresh(enumeration.lock().unwrap(), || {
+            pending.store(false, Ordering::Release);
+            assert!(!pending.swap(true, Ordering::AcqRel));
+            assert!(
+                enumeration.try_lock().is_ok(),
+                "a refresh requested after completion must be able to acquire enumeration"
+            );
+        });
+    }
+
+    #[test]
     fn extra_stream_recovery_does_not_request_healthy_primary_keyframes() {
         let make_stream = |ssrc: u32, synced: bool, active: bool| {
             let queue = Arc::new(crate::video::decode_queue::DecodeQueue::default());
@@ -28,6 +42,15 @@ mod tests {
         ];
         assert_eq!(video_pli_targets(10, false, &streams), vec![11]);
         assert_eq!(video_pli_targets(10, true, &streams), vec![10, 11]);
+    }
+
+    #[test]
+    fn extra_stream_sequences_cannot_create_primary_video_loss() {
+        let mut stats = RxStats::default();
+        assert!(!record_primary_video_sequence(&mut stats, 10, 10, 1));
+        assert!(!record_primary_video_sequence(&mut stats, 10, 11, 777));
+        assert!(!record_primary_video_sequence(&mut stats, 10, 10, 2));
+        assert!(record_primary_video_sequence(&mut stats, 10, 10, 4));
     }
 
     #[test]

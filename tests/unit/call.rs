@@ -111,6 +111,24 @@ mod tests {
     }
 
     #[test]
+    fn fallback_group_dial_cancels_primary_as_a_direct_leg() {
+        for is_video in [false, true] {
+            let mut state = pending_test_call();
+            state.is_group = true;
+            state.is_video = is_video;
+            state.thread_id = "group_42".into();
+            assert!(!state.uses_group_protocol());
+            assert_eq!(
+                pending_dial_cancel_signals(&state),
+                vec![(
+                    405,
+                    json!({"toId":"peer-1","callId":1,"callType":if is_video { 3 } else { 1 }})
+                )],
+            );
+        }
+    }
+
+    #[test]
     fn queued_call_action_retains_its_originating_account() {
         let (cmd_tx, mut receiver) = mpsc::unbounded_channel();
         let bridge = CallBridge {

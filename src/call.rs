@@ -1181,6 +1181,11 @@ struct PureRustCallState {
 }
 
 impl PureRustCallState {
+    fn uses_group_protocol(&self) -> bool {
+        // Per-member fallback retains the group conversation but uses direct peer legs.
+        self.is_group && !self.group_host_call.is_empty()
+    }
+
     fn swap_with_extra_leg(&mut self, idx: usize) {
         if idx >= self.extra_legs.len() {
             return;
@@ -1238,7 +1243,7 @@ async fn try_install_dialed_call(
 
 fn pending_dial_cancel_signals(state: &PureRustCallState) -> Vec<(i64, Value)> {
     let mut signals = Vec::new();
-    if state.is_group {
+    if state.uses_group_protocol() {
         let host = state
             .group_host_call
             .parse::<u64>()
@@ -3283,7 +3288,7 @@ impl CallBridge {
                                 let rtcp_ip = st.rtcp_ip.clone();
                                 let sess_id = st.sess_id.clone();
                                 let ext = st.extend_data.clone();
-                                let is_group = st.is_group;
+                                let is_group = st.uses_group_protocol();
                                 let is_video = st.is_video;
                                 let group_host_call = st.group_host_call.clone();
                                 let group_partners_str = st.group_partners_str.clone();
@@ -3296,7 +3301,7 @@ impl CallBridge {
                                         &st.udp_rtp_sock,
                                         st.rtp_ip.parse::<std::net::SocketAddr>(),
                                     ) {
-                                        if st.is_group {
+                                        if st.uses_group_protocol() {
                                             let pkt_gp = build_zrtp_group_ping_packet(
                                                 st.from_uid_u32,
                                                 st.relay_token,
@@ -3336,7 +3341,7 @@ impl CallBridge {
                                             let _ = rsock.try_send_to(&pkt_p, target);
                                         }
                                     }
-                                    if st.is_group {
+                                    if st.uses_group_protocol() {
                                         crate::media::set_group_srtp_key(
                                             Some(st.sess_id.clone()),
                                             true,
@@ -3533,7 +3538,7 @@ impl CallBridge {
                                     media.set_cam_enabled(is_on_cam);
                                 }
                             }
-                            let is_group = st.is_group;
+                            let is_group = st.uses_group_protocol();
                             let group_tid = st.thread_id.clone();
                             let group_host = st.group_host_call.clone();
                             let self_uid32 = st.from_uid_u32;
@@ -3598,6 +3603,12 @@ impl CallBridge {
                         let s_snap = session.lock().await.clone();
                         let mut guard = active_call.lock().await;
                         if let Some(ref mut st) = *guard {
+                            if !st.uses_group_protocol() {
+                                let _ = gui_tx.send(GuiEvent::StatusUpdate(
+                                    "Cuộc gọi đang dùng kết nối riêng với từng thành viên; hãy kết thúc và gọi nhóm mới để thêm người.".into(),
+                                ));
+                                continue;
+                            }
                             let call_id = st.call_id;
                             let thread_id = st.thread_id.clone();
                             let grp_name = st.partner_name.clone();
@@ -3699,7 +3710,7 @@ impl CallBridge {
                             let rtp_ip = st.rtp_ip.clone();
                             let rtcp_ip = st.rtcp_ip.clone();
                             let sess_id = st.sess_id.clone();
-                            let is_group = st.is_group;
+                            let is_group = st.uses_group_protocol();
                             let is_caller = st.is_caller;
                             let is_connected = st.is_connected;
                             let group_host_call = st.group_host_call.clone();
@@ -4188,7 +4199,7 @@ impl CallBridge {
                                             &st.udp_rtp_sock,
                                             st.rtp_ip.parse::<std::net::SocketAddr>(),
                                         ) {
-                                            if st.is_group {
+                                            if st.uses_group_protocol() {
                                                 let pkt_gp = build_zrtp_group_ping_packet(
                                                     st.from_uid_u32,
                                                     st.relay_token,
@@ -4220,13 +4231,13 @@ impl CallBridge {
                                                 let _ = rsock.try_send_to(&pkt_p, target);
                                             }
                                         }
-                                        let is_group_call = st.is_group;
+                                        let is_group_call = st.uses_group_protocol();
                                         if !(is_group_call
                                             && st.media.is_some()
                                             && st.relay_token != 0)
                                         {
                                             st.media = None;
-                                            if st.is_group {
+                                            if st.uses_group_protocol() {
                                                 crate::media::set_group_srtp_key(
                                                     Some(st.sess_id.clone()),
                                                     true,
@@ -4343,7 +4354,7 @@ impl CallBridge {
                                             st.extra_legs.remove(0);
                                             continue;
                                         }
-                                        if st.is_group {
+                                        if st.uses_group_protocol() {
                                             if let Some(fid) = data
                                                 .get("fromId")
                                                 .and_then(|v| {
@@ -4470,7 +4481,7 @@ impl CallBridge {
                                         st.extra_legs.remove(0);
                                         continue;
                                     }
-                                    if st.is_group && act == "group_end_call" {
+                                    if st.uses_group_protocol() && act == "group_end_call" {
                                         let leaver_uid = data
                                             .get("fromId")
                                             .and_then(|v| {
