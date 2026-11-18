@@ -176,6 +176,11 @@ impl VideoIngress {
         result
     }
 
+    /// Append bytes while capping both the assembled access unit and the
+    /// buffer capacity requested from the allocator.
+    ///
+    /// # Errors
+    /// Returns an error if the bytes would grow the access unit beyond 1 MiB.
     fn append(&mut self, bytes: &[u8]) -> Result<()> {
         ensure!(
             bytes.len() <= MAX_ACCESS_UNIT - self.unit.len(),

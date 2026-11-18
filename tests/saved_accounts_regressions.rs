@@ -6,6 +6,10 @@ mod accounts;
 
 use accounts::SavedAccountsState;
 
+/// Ensure repeated paints cannot start duplicate requests before or after a load.
+///
+/// # Panics
+/// Panics if an initial load is skipped or a reload bypasses invalidation.
 #[test]
 fn repaint_requests_are_coalesced_until_explicit_refresh() {
     let mut state = SavedAccountsState::default();

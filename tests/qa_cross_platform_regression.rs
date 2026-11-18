@@ -36,13 +36,18 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static CWD_LOCK: Mutex<()> = Mutex::new(());
 
 fn create_isolated_temp_dir(prefix: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "ctdozlite-qa-{prefix}-{}-{}",
-        std::process::id(),
-        TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("Failed to create temp test directory");
-    dir
+    loop {
+        let dir = std::env::temp_dir().join(format!(
+            "ctdozlite-qa-{prefix}-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return dir,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => panic!("Failed to create temp test directory: {error}"),
+        }
+    }
 }
 
 // ============================================================================
@@ -439,6 +444,7 @@ fn qa_sqlite_timeline_user_feed_and_realtime_like_comment_override() {
 // 2. MULTI-ACCOUNT SNAPSHOT & QUICK-LOGIN LIFECYCLE (`src/account_manager.rs`)
 // ============================================================================
 
+/// Switch between saved identities while preserving each canonical history database.
 #[test]
 fn qa_multi_account_snapshot_list_switch_and_delete_lifecycle() {
     let _guard = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -483,6 +489,7 @@ fn qa_multi_account_snapshot_list_switch_and_delete_lifecycle() {
         assert_eq!(history_ids("accounts/111000111_history.db"), vec!["legacy-a"]);
         assert!(!std::path::Path::new("threads_cache.json").exists());
         assert!(std::path::Path::new("zalo_history.db").exists());
+        assert_eq!(history_ids("zalo_history.db"), vec!["legacy-a"]);
 
         // 2) Tài khoản 2 (UIN: 222000222): lưu trực tiếp vào `accounts/222000222_*`.
         // Dù root có file cũ còn sót cũng KHÔNG được ghi đè lên tài khoản 2.

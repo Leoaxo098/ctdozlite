@@ -517,6 +517,10 @@ pub fn sync_background_account_snapshot(uin: &str, epoch_at_read: u64) -> Result
 }
 
 
+/// Return the original session bytes after verifying the saved login belongs to `uin`.
+///
+/// # Errors
+/// Returns an error if the file is unreadable, malformed, or belongs to another account.
 fn read_owned_session(path: &Path, uin: &str) -> Result<Vec<u8>> {
     let bytes = std::fs::read(path)?;
     let saved: crate::session::SavedSession = serde_json::from_slice(&bytes)
@@ -527,6 +531,10 @@ fn read_owned_session(path: &Path, uin: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Prepare the account history store before atomically saving a copy of its active session.
+///
+/// # Errors
+/// Returns an error if the account or session is invalid, or if local persistence fails.
 fn save_current_account_snapshot_in(root: &Path, uin: &str) -> Result<()> {
     save_current_account_snapshot_unlocked(root, uin)
 }
@@ -599,6 +607,10 @@ pub fn logout_account_in(root: &Path, uin: &str) -> Result<()> {
     remove_if_exists(&root.join("session.json"))
 }
 
+/// Remove a session artifact idempotently so interrupted cleanup can be retried.
+///
+/// # Errors
+/// Returns filesystem errors other than a missing file.
 fn remove_if_exists(path: &Path) -> Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),

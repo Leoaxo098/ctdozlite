@@ -40,6 +40,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pending_answer_requires_same_call_and_current_account() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let root = crate::gui::GuiTx::new(tx, eframe::egui::Context::default());
+        let events = root.scoped();
+        let mut incoming = pending_test_call();
+        incoming.is_caller = false;
+        let identity = (incoming.call_id, incoming.started_at);
+        assert!(incoming.matches_pending_answer(identity, &events));
+        incoming.started_at += std::time::Duration::from_secs(1);
+        assert!(!incoming.matches_pending_answer(identity, &events));
+        incoming.started_at = identity.1;
+        root.advance_account();
+        assert!(!incoming.matches_pending_answer(identity, &events));
+    }
+
     #[tokio::test]
     async fn late_dial_is_rejected_after_account_change_and_its_keepalive_stops() {
         let (tx, _rx) = std::sync::mpsc::channel();

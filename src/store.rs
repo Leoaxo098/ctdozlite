@@ -290,7 +290,12 @@ impl MessageStore {
             tx.execute_batch("INSERT OR IGNORE INTO messages(msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json)
                 SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json FROM legacy_history.messages;
                 INSERT OR IGNORE INTO threads(thread_id, name, is_group, last_ts, last_read_msg_id, vanish_duration_sec, vanish_started_at_sec, contact_name)
-                SELECT thread_id, name, is_group, last_ts, last_read_msg_id, vanish_duration_sec, vanish_started_at_sec, contact_name FROM legacy_history.threads;
+                SELECT t.thread_id, t.name, t.is_group, t.last_ts, t.last_read_msg_id,
+                       CASE WHEN t.vanish_duration_sec > 0 THEN t.vanish_duration_sec ELSE COALESCE(v.duration_sec, 0) END,
+                       CASE WHEN t.vanish_duration_sec > 0 THEN t.vanish_started_at_sec ELSE COALESCE(v.started_at_sec, 0) END,
+                       t.contact_name
+                FROM legacy_history.threads AS t
+                LEFT JOIN legacy_history.thread_vanish AS v ON v.thread_id = t.thread_id AND v.duration_sec > 0;
                 INSERT INTO account_store_metadata(key, value) VALUES ('legacy_imported', '1');")?;
             if has_scheduled_messages {
                 // Scheduler IDs are local autoincrement values, so both databases can
@@ -307,6 +312,27 @@ impl MessageStore {
     /// Messages per thread loaded at startup / on refresh. The list only needs the newest one
     /// for ordering and preview; opening a thread reads deeper (`LoadGroupHistory`).
     pub const PRELOAD_MSGS: usize = 20;
+
+    /// Remove local history and its message-derived records in one transaction.
+    ///
+    /// Account metadata, scheduled deliveries, and workspace configuration are retained.
+    ///
+    /// # Errors
+    /// Returns a database error if the wipe cannot be completed.
+    pub fn wipe_history(&mut self) -> Result<()> {
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "DELETE FROM message_edits;
+             DELETE FROM message_reminders;
+             DELETE FROM saved_items;
+             DELETE FROM drafts;
+             DELETE FROM thread_vanish;
+             DELETE FROM messages;
+             DELETE FROM threads;",
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
 
     /// Mở SQLite mà KHÔNG chạy migration/khởi tạo schema (đọc đường nhanh).
     /// Dùng cho lookup nền (vd. watch keyword khi match tin mới): DB cũ thiếu
@@ -2537,6 +2563,7 @@ impl MessageStore {
 
 // Counts may be refreshed from history without event IDs. Retain replay identities across
 // metadata upserts; an older or incomplete writer cannot erase the local deduplication ledger.
+/// Merge persisted reaction versions into replacement metadata so replay stays idempotent.
 fn preserve_reaction_replay_metadata(previous: &str, incoming: &str) -> String {
     type Versions = std::collections::BTreeMap<String, crate::reactions::ReactionVersion>;
     let old: Versions = serde_json::from_str::<serde_json::Value>(previous)
@@ -2568,6 +2595,7 @@ fn preserve_reaction_replay_metadata(previous: &str, incoming: &str) -> String {
 }
 
 impl From<&ChatMessage> for StoredMessage {
+    /// Store chat fields and encode optional message details and reaction versions as row metadata.
     fn from(m: &ChatMessage) -> Self {
         let mut meta = serde_json::Map::new();
         let msg_type = if let Some(sid) = m.sticker_id {

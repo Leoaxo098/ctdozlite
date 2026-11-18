@@ -80,6 +80,7 @@ mod tests {
     }
 
     #[test]
+    /// Verify that a delayed snapshot absorbs covered queued events and counts only the new one.
     fn late_snapshot_reconciles_queued_replay_before_adding_a_new_event() {
         let replay = parse_reaction_events(&wire_frame(&["1", "2", "3", "4", "5"])["data"]);
         let new = parse_reaction_events(&wire_frame(&["6"])["data"]);
@@ -280,6 +281,7 @@ mod tests {
     }
 
     #[test]
+    /// Exercise replay deduplication after the reaction snapshot is restored from SQLite.
     fn sqlite_loaded_snapshot_deduplicates_replay_before_accepting_new_events() {
         let events = parse_reaction_events(&wire_frame(&["8460599999999"])["data"]);
         let mut messages = vec![crate::chat::ChatMessage {
@@ -579,3 +581,50 @@ mod tests {
         assert!(live_msg.reactions.is_empty());
     }
 }
+
+    #[test]
+    fn counts_survive_alternating_message_and_inbox_updates() {
+        let events = parse_reaction_events(&wire_frame(&["1", "2", "3", "4"])["data"]);
+        let mut message = crate::chat::ChatMessage {
+            id: "8460448471161".into(),
+            ..Default::default()
+        };
+        let mut inbox = ReactionInbox::default();
+
+        assert!(message.apply_reaction(&events[0]));
+        assert!(inbox.ingest(&events[1..2], std::slice::from_mut(&mut message)));
+        assert_eq!(total_count(&message.reaction_summaries), 2);
+        assert!(message.apply_reaction(&events[2]));
+        assert_eq!(total_count(&message.reaction_summaries), 3);
+        inbox.observe_loaded(std::slice::from_ref(&message), &events[..3]);
+        assert!(inbox.record_new(&events[..3]).is_empty());
+        assert!(!inbox.apply_to(std::slice::from_mut(&mut message)));
+        assert_eq!(total_count(&message.reaction_summaries), 3);
+        assert!(!message.apply_reaction(&events[1]));
+        assert!(inbox.ingest(&events[3..], std::slice::from_mut(&mut message)));
+        assert_eq!(total_count(&message.reaction_summaries), 4);
+    }
+
+    #[test]
+    fn queued_covered_clear_preserves_later_additions_in_restored_snapshot() {
+        let mut events = parse_reaction_events(&wire_frame(&["1", "2", "3", "4"])["data"]);
+        events[1].r_type = -1;
+        let mut message = crate::chat::ChatMessage {
+            id: "8460448471161".into(),
+            ..Default::default()
+        };
+        let mut initial = ReactionInbox::default();
+        assert!(initial.ingest(&events[..3], std::slice::from_mut(&mut message)));
+        assert_eq!(total_count(&message.reaction_summaries), 1);
+        let mut restored = serde_json::from_value(serde_json::to_value(message).unwrap()).unwrap();
+
+        let mut inbox = ReactionInbox::default();
+        inbox.ingest(&events[1..2], &mut []);
+        inbox.ingest(&events[3..], &mut []);
+        assert_eq!(inbox.pending_len(), 2);
+        inbox.apply_to(std::slice::from_mut(&mut restored));
+        assert_eq!(total_count(&restored.reaction_summaries), 2);
+        assert_eq!(inbox.pending_len(), 0);
+        assert!(!inbox.ingest(&events, std::slice::from_mut(&mut restored)));
+        assert_eq!(total_count(&restored.reaction_summaries), 2);
+    }

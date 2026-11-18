@@ -924,6 +924,119 @@ mod tests {
         assert!(retry_started && cleanup_finished);
     }
 
+    #[tokio::test]
+    async fn committed_wipe_discards_old_messages_even_if_cache_cleanup_fails() {
+        let root = std::env::temp_dir().join(format!(
+            "ctdozlite-tui-wipe-cache-failure-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let cache = root.join("accounts/user-a_threads.json");
+        std::fs::create_dir_all(&cache).unwrap();
+        let mut store = crate::store::MessageStore::open_account_in(&root, "user-a").unwrap();
+        let threads = vec![Thread {
+            id: "thread-a".into(),
+            preview: "Pre-wipe history".into(),
+            messages: vec![ChatMessage {
+                id: "msg-a".into(),
+                text: "Pre-wipe history".into(),
+                ts: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        crate::store::persist_threads(&mut store, &threads).unwrap();
+        let mut session = Session::new(false, false, false).unwrap();
+        let mut app = TuiApp::new(&mut session, threads);
+        app.session.login = Some(crate::session::LoginInfo {
+            uin: "user-a".into(),
+            ..Default::default()
+        });
+        app.store = Some(store);
+        let action = || ConfirmAction {
+            question: String::new(),
+            detail: String::new(),
+            kind: ConfirmKind::WipeLocalData,
+            thread_id: String::new(),
+            msg_id: String::new(),
+        };
+        app.run_confirm_in(action(), &root);
+        wait_for_test_reset(&mut app).await;
+        let cleanup_failed = app.status.contains("bộ nhớ đệm");
+        let preview_cleared = app.threads[0].preview.is_empty();
+        let store = crate::store::MessageStore::open_account_in(&root, "user-a").unwrap();
+        assert!(store.messages_for("thread-a", 10).unwrap().is_empty());
+        app.store = Some(store);
+        app.persist_thread_by_id("thread-a");
+        let history_stayed_empty = app
+            .store
+            .as_ref()
+            .unwrap()
+            .messages_for("thread-a", 10)
+            .unwrap()
+            .is_empty();
+
+        std::fs::remove_dir(&cache).unwrap();
+        std::fs::write(&cache, b"[]").unwrap();
+        app.run_confirm_in(action(), &root);
+        wait_for_test_reset(&mut app).await;
+        let cache_removed = !cache.exists();
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(
+            history_stayed_empty,
+            "a new snapshot restored wiped history"
+        );
+        assert!(preview_cleared && cleanup_failed && cache_removed);
+    }
+
+    #[tokio::test]
+    async fn summary_task_is_tracked_before_it_can_run() {
+        let mut session = Session::new(false, false, false).unwrap();
+        let mut app = TuiApp::new(
+            &mut session,
+            vec![Thread {
+                id: "thread-a".into(),
+                ..Default::default()
+            }],
+        );
+        assert!(app.handle_slash("/sum"));
+        let tasks = app.background_tasks.get_mut();
+        assert_eq!(tasks.len(), 1);
+        // The current-thread runtime has not polled the command yet.
+        tasks[0].abort();
+    }
+
+    #[test]
+    fn completion_from_before_reset_cannot_restore_console_output() {
+        let mut session = Session::new(false, false, false).unwrap();
+        let mut app = TuiApp::new(
+            &mut session,
+            vec![Thread {
+                id: "thread-a".into(),
+                ..Default::default()
+            }],
+        );
+        app.session.login = Some(crate::session::LoginInfo {
+            uin: "user-a".into(),
+            ..Default::default()
+        });
+        app.store = Some(crate::store::MessageStore::open(":memory:").unwrap());
+        let finish_old_command = app.console_completion("thread-a".into());
+        app.reset_generation += 1;
+        finish_old_command("Pre-wipe summary".into());
+        app.check_background_events();
+        assert!(app.threads[0].messages.is_empty());
+
+        app.console_completion("thread-a".into())("New summary".into());
+        app.check_background_events();
+        assert_eq!(app.threads[0].messages[0].text, "New summary");
+    }
+
+    /// Drive the event queue until the asynchronous reset is reported to the terminal state.
+    ///
+    /// # Panics
+    /// Panics if reset has not finished within three seconds.
     async fn wait_for_test_reset(app: &mut TuiApp<'_>) {
         tokio::time::timeout(Duration::from_secs(3), async {
             while app.local_reset_pending {

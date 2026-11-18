@@ -115,6 +115,7 @@ pub struct VideoDecoder {
     decoder: Option<Decoder>,
     sps: BTreeMap<u32, (Vec<u8>, SpsInfo)>,
     pps: BTreeMap<u32, (Vec<u8>, u32)>,
+    parameter_sets_pending: bool,
     synchronized: bool,
 }
 impl VideoDecoder {
@@ -126,6 +127,7 @@ impl VideoDecoder {
             decoder: None,
             sps: BTreeMap::new(),
             pps: BTreeMap::new(),
+            parameter_sets_pending: false,
             synchronized: false,
         })
     }
@@ -148,6 +150,12 @@ impl VideoDecoder {
         result
     }
 
+    /// Validate and cache parameter sets before native decoding. Return no
+    /// frame while required sets, an initial IDR, or decoded output are pending.
+    ///
+    /// # Errors
+    /// Returns an error for malformed or unsupported H.264, exceeded buffer
+    /// limits, inconsistent dimensions, or native decoder failures.
     fn decode_inner(&mut self, annexb: &[u8]) -> Result<Option<DecodedFrame>> {
         let nals = annexb_nals(annexb)?;
         // Subset SPS and MVC/SVC extensions must not bypass the dimension preflight.
@@ -160,6 +168,8 @@ impl VideoDecoder {
             if nal[0] & 0x1f == 7 {
                 ensure!(nal.len() <= 65536, "SPS exceeds limit");
                 let info = inspect_sps(nal)?;
+                self.parameter_sets_pending |=
+                    self.sps.get(&info.id).is_none_or(|old| old.0 != *nal);
                 if self.sps.get(&info.id).is_some_and(|old| old.0 != *nal) {
                     self.decoder = None;
                     self.synchronized = false;
@@ -180,6 +190,7 @@ impl VideoDecoder {
                 let id = bits.ue()?;
                 let sps_id = bits.ue()?;
                 ensure!(id < 256 && sps_id < 32, "invalid parameter-set ID");
+                self.parameter_sets_pending |= self.pps.get(&id).is_none_or(|old| old.0 != *nal);
                 if self.pps.get(&id).is_some_and(|old| old.0 != *nal) {
                     self.decoder = None;
                     self.synchronized = false;
@@ -231,7 +242,7 @@ impl VideoDecoder {
         if !has_slice || (!self.synchronized && !has_idr) {
             return Ok(None);
         }
-        let prepend_sets = self.decoder.is_none() || has_idr;
+        let prepend_sets = self.decoder.is_none() || has_idr || self.parameter_sets_pending;
         let set_bytes = if prepend_sets {
             self.sps
                 .values()
@@ -284,10 +295,11 @@ impl VideoDecoder {
             );
         }
         let decoder = self.decoder.as_mut().context("missing H264 decoder")?;
-        let Some(yuv) = decoder
+        let frame = decoder
             .decode(&packet)
-            .context("decode native H264 frame")?
-        else {
+            .context("decode native H264 frame")?;
+        self.parameter_sets_pending = false;
+        let Some(yuv) = frame else {
             return Ok(None);
         };
         let (width, height) = yuv.dimensions();
@@ -354,6 +366,11 @@ struct SpsInfo {
     height: usize,
 }
 
+/// Borrow NAL payloads without their Annex B start codes or trailing padding.
+///
+/// # Errors
+/// Returns an error for oversized input, too many NALs, missing start codes,
+/// empty NALs, or invalid NAL headers.
 fn annexb_nals(bytes: &[u8]) -> Result<Vec<&[u8]>> {
     ensure!(
         !bytes.is_empty() && bytes.len() <= MAX_UNIT,
@@ -401,6 +418,11 @@ fn unescape(bytes: &[u8]) -> Result<Vec<u8>> {
     unescape_prefix(bytes, bytes.len())
 }
 
+/// Remove emulation-prevention bytes within the requested decoded prefix so
+/// callers can inspect slice headers without copying their full payload.
+///
+/// # Errors
+/// Returns an error if a scanned escape precedes a byte outside the permitted range.
 fn unescape_prefix(bytes: &[u8], limit: usize) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(bytes.len().min(limit));
     let mut zeros = 0;
@@ -431,6 +453,10 @@ impl<'a> Bits<'a> {
     fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, offset: 0 }
     }
+    /// Consume up to 32 bits from the current position, most significant bit first.
+    ///
+    /// # Errors
+    /// Returns an error if the requested bits cannot fit in the result or input.
     fn read(&mut self, count: usize) -> Result<u32> {
         ensure!(
             count <= 32 && self.offset + count <= self.bytes.len() * 8,
@@ -444,6 +470,10 @@ impl<'a> Bits<'a> {
         }
         Ok(value)
     }
+    /// Consume one unsigned Exp-Golomb code from the H.264 bitstream.
+    ///
+    /// # Errors
+    /// Returns an error if the code is truncated or has more than 31 leading zeros.
     fn ue(&mut self) -> Result<u32> {
         let mut zeros = 0;
         while self.read(1)? == 0 {
@@ -452,6 +482,10 @@ impl<'a> Bits<'a> {
         }
         Ok(((1u64 << zeros) - 1 + u64::from(self.read(zeros)?)) as u32)
     }
+    /// Consume one signed Exp-Golomb code, mapping odd code numbers to positives.
+    ///
+    /// # Errors
+    /// Returns an error if the underlying Exp-Golomb code is truncated or too large.
     fn se(&mut self) -> Result<i64> {
         let code = i64::from(self.ue()?);
         Ok(if code & 1 == 0 {
@@ -462,6 +496,15 @@ impl<'a> Bits<'a> {
     }
 }
 
+/// Extract the SPS identifier and visible dimensions while enforcing codec
+/// and allocation limits before native decoding.
+///
+/// # Errors
+/// Returns an error for malformed fields, unsupported encoding parameters,
+/// or coded or cropped dimensions outside the supported range.
+///
+/// # Panics
+/// Panics if the caller supplies an empty NAL without its header byte.
 fn inspect_sps(nal: &[u8]) -> Result<SpsInfo> {
     let rbsp = unescape(&nal[1..])?;
     let mut bits = Bits::new(&rbsp);

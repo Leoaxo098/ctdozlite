@@ -87,6 +87,8 @@ impl DecodeQueue {
         (reset, state.units.pop_front())
     }
 
+    /// Recover a poisoned queue by discarding pending units and requesting a
+    /// decoder reset before references can be reused.
     fn lock(&self) -> MutexGuard<'_, QueueState> {
         match self.state.lock() {
             Ok(state) => state,

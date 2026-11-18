@@ -190,14 +190,20 @@ enum BgEvent {
     ConsoleLine {
         thread_id: String,
         text: String,
+        generation: u64,
     },
     UpdateAvailable(crate::gui::UpdateCheckResult),
     SendFailed(String),
     ActionFailed(String),
     LocalResetDone {
         logout: bool,
-        result: std::result::Result<String, String>,
+        result: std::result::Result<LocalResetOutcome, String>,
     },
+}
+
+enum LocalResetOutcome {
+    Complete,
+    WipedWithCacheError(String),
 }
 
 /// Braille spinner frames (omp-style busy indicator).
@@ -301,9 +307,11 @@ pub struct TuiApp<'a> {
     bg_tx: Sender<BgEvent>,
     background_tasks: RefCell<Vec<tokio::task::JoinHandle<()>>>,
     local_reset_pending: bool,
+    reset_generation: u64,
 }
 
 impl<'a> TuiApp<'a> {
+    /// Initialize the terminal state from cached threads and hydrate recent history when available.
     pub fn new(session: &'a mut Session, mut threads: Vec<Thread>) -> Self {
         let store = session
             .login
@@ -362,6 +370,7 @@ impl<'a> TuiApp<'a> {
             bg_tx: tx,
             background_tasks: RefCell::new(Vec::new()),
             local_reset_pending: false,
+            reset_generation: 0,
         };
         app.rebuild_filter();
         app.ensure_msg_selection();
@@ -372,6 +381,7 @@ impl<'a> TuiApp<'a> {
         self.session.login.as_ref().map(|login| login.uin.clone())
     }
 
+    /// Cache the signed-in account's thread previews only outside local reset.
     fn save_account_cache(&self) {
         if !self.local_reset_pending {
             if let Some(uin) = self.account_uin() {
@@ -380,13 +390,36 @@ impl<'a> TuiApp<'a> {
         }
     }
 
+    /// Track active tasks so local reset can cancel them and wait for their completion.
     fn spawn_background(&self, future: impl std::future::Future<Output = ()> + Send + 'static) {
-        if self.local_reset_pending {
-            return;
+        if !self.local_reset_pending {
+            self.track_background(tokio::spawn(future));
         }
+    }
+
+    fn spawn_blocking_background(&self, work: impl FnOnce() + Send + 'static) {
+        if !self.local_reset_pending {
+            // Reset must wait for writes that began before cancellation.
+            self.track_background(tokio::task::spawn_blocking(work));
+        }
+    }
+
+    fn track_background(&self, task: tokio::task::JoinHandle<()>) {
         let mut tasks = self.background_tasks.borrow_mut();
         tasks.retain(|task| !task.is_finished());
-        tasks.push(tokio::spawn(future));
+        tasks.push(task);
+    }
+
+    fn console_completion(&self, thread_id: String) -> impl FnOnce(String) + Send + 'static {
+        let tx = self.bg_tx.clone();
+        let generation = self.reset_generation;
+        move |text| {
+            let _ = tx.send(BgEvent::ConsoleLine {
+                thread_id,
+                text,
+                generation,
+            });
+        }
     }
 
     fn session_clone(&self) -> Session {
@@ -748,6 +781,7 @@ impl<'a> TuiApp<'a> {
         chat::save_threads_cache(&self.threads);
     }
 
+    /// Persist threads for the current account, reopening its store if needed.
     fn persist_snapshot(&mut self, threads: &[Thread]) {
         if self.local_reset_pending {
             return;
@@ -779,6 +813,7 @@ impl<'a> TuiApp<'a> {
         self.persist_snapshot(&snapshot);
     }
 
+    /// Write a captured account snapshot on the blocking pool and retain the handle for reset.
     fn persist_async(&self) {
         if self.local_reset_pending {
             return;
@@ -787,15 +822,14 @@ impl<'a> TuiApp<'a> {
             return;
         };
         let snapshot = self.threads.clone();
-        // Keep the blocking task's handle so a wipe can wait for an already-running write.
-        let task = tokio::task::spawn_blocking(move || {
+        self.spawn_blocking_background(move || {
             if let Ok(mut st) = crate::store::MessageStore::open_account(&uin) {
                 let _ = crate::store::persist_threads(&mut st, &snapshot);
             }
         });
-        self.background_tasks.borrow_mut().push(task);
     }
 
+    /// Poll from the current cursor with at most one outstanding request for the signed-in account.
     fn spawn_poll(&mut self) {
         if self.local_reset_pending || self.poll_inflight || self.session.login.is_none() {
             return;
@@ -818,6 +852,7 @@ impl<'a> TuiApp<'a> {
         });
     }
 
+    /// Fetch the contact list with available previews and mute settings in the background.
     fn spawn_refresh(&mut self) {
         self.status = "Đang làm mới...".into();
         let session = self.session_clone();
@@ -858,6 +893,7 @@ impl<'a> TuiApp<'a> {
         });
     }
 
+    /// Fetch up to 50 recent messages for the selected group and return them to the UI.
     fn spawn_history(&mut self) {
         let Some(t) = self.threads.get(self.selected_thread) else {
             return;
@@ -887,6 +923,7 @@ impl<'a> TuiApp<'a> {
         });
     }
 
+    /// Open the pack list and load it once when local pack data is unavailable.
     fn open_sticker_store(&mut self) {
         self.overlay = Overlay::Sticker;
         self.sticker.stage = 0;
@@ -922,6 +959,7 @@ impl<'a> TuiApp<'a> {
         *idx = ((cur + delta).clamp(0, (len - 1) as isize)) as usize;
     }
 
+    /// Open the chosen pack or send the selected sticker, according to the active picker stage.
     fn sticker_enter(&mut self) {
         if self.sticker.stage == 0 {
             let Some(pack) = self.sticker.packs.get(self.sticker.pack_idx) else {
@@ -975,6 +1013,7 @@ impl<'a> TuiApp<'a> {
         }
     }
 
+    /// Insert a local sticker preview and dispatch the send for the selected conversation.
     fn send_sticker(&mut self, item: StickerItem) {
         let Some(t) = self.threads.get(self.selected_thread) else {
             return;
@@ -1031,6 +1070,7 @@ impl<'a> TuiApp<'a> {
         self.status = "Đã gửi nhãn dán".into();
     }
 
+    /// Use the current draft as a caption when uploading a valid file to the selected conversation.
     fn send_attachment(&mut self, path: PathBuf) {
         if !path.is_file() {
             self.status = format!("Không tìm thấy tệp: {}", path.display());
@@ -1400,14 +1440,14 @@ impl<'a> TuiApp<'a> {
                     self.push_console_local(&tid, &format!("Ghi chú [{tname}]:\n{shown}"));
                 } else {
                     // edit (async save like GUI debounce, but immediate here)
-                    let tx = self.bg_tx.clone();
+                    let complete = self.console_completion(tid.clone());
                     let uin = self
                         .session
                         .login
                         .as_ref()
                         .map(|l| l.uin.clone())
                         .unwrap_or_default();
-                    tokio::spawn(async move {
+                    self.spawn_blocking_background(move || {
                         let db = crate::store::db_path_for_account(&uin);
                         let res = (|| -> anyhow::Result<()> {
                             let mut st = crate::store::MessageStore::open(&db)?;
@@ -1418,10 +1458,7 @@ impl<'a> TuiApp<'a> {
                             Ok(()) => format!("Đã lưu ghi chú [{tname}]"),
                             Err(e) => format!("Lỗi lưu ghi chú: {e}"),
                         };
-                        let _ = tx.send(BgEvent::ConsoleLine {
-                            thread_id: tid,
-                            text: line,
-                        });
+                        complete(line);
                     });
                     self.busy = true;
                     self.status = "Đang lưu ghi chú...".into();
@@ -1429,14 +1466,14 @@ impl<'a> TuiApp<'a> {
             }
             "watch" => {
                 let arg_w = arg.clone();
-                let tx = self.bg_tx.clone();
+                let complete = self.console_completion(tid.clone());
                 let uin = self
                     .session
                     .login
                     .as_ref()
                     .map(|l| l.uin.clone())
                     .unwrap_or_default();
-                tokio::spawn(async move {
+                self.spawn_blocking_background(move || {
                     let db = crate::store::db_path_for_account(&uin);
                     let line = (|| -> anyhow::Result<String> {
                         let mut st = crate::store::MessageStore::open(&db)?;
@@ -1469,10 +1506,7 @@ impl<'a> TuiApp<'a> {
                         Ok(s) => s,
                         Err(e) => format!("Lỗi watch: {e}"),
                     };
-                    let _ = tx.send(BgEvent::ConsoleLine {
-                        thread_id: tid,
-                        text,
-                    });
+                    complete(text);
                 });
                 self.busy = true;
                 self.status = "Đang xử lý watch...".into();
@@ -1544,7 +1578,7 @@ impl<'a> TuiApp<'a> {
                 } else {
                     // run script by name (async sandbox, outbox drained as console lines)
                     let arg_run = arg_s.clone();
-                    let tx = self.bg_tx.clone();
+                    let complete = self.console_completion(tid.clone());
                     let threads = self.threads.clone();
                     let uin = self
                         .session
@@ -1552,7 +1586,7 @@ impl<'a> TuiApp<'a> {
                         .as_ref()
                         .map(|l| l.uin.clone())
                         .unwrap_or_default();
-                    tokio::spawn(async move {
+                    self.spawn_blocking_background(move || {
                         let db = crate::store::db_path_for_account(&uin);
                         let line = (|| -> anyhow::Result<String> {
                             let st = crate::store::MessageStore::open(&db)?;
@@ -1580,10 +1614,7 @@ impl<'a> TuiApp<'a> {
                             Ok(s) => s,
                             Err(e) => format!("Lỗi script: {e}"),
                         };
-                        let _ = tx.send(BgEvent::ConsoleLine {
-                            thread_id: tid,
-                            text,
-                        });
+                        complete(text);
                     });
                     self.busy = true;
                     self.status = format!("Đang chạy script '{arg_s}'...");
@@ -1592,7 +1623,7 @@ impl<'a> TuiApp<'a> {
             "sum" => {
                 let arg_q = arg.clone();
                 let ov = self.llm_override.clone();
-                let tx = self.bg_tx.clone();
+                let complete = self.console_completion(tid.clone());
                 let threads = self.threads.clone();
                 let uin = self
                     .session
@@ -1600,7 +1631,7 @@ impl<'a> TuiApp<'a> {
                     .as_ref()
                     .map(|l| l.uin.clone())
                     .unwrap_or_default();
-                tokio::spawn(async move {
+                self.spawn_background(async move {
                     let db = crate::store::db_path_for_account(&uin);
                     let text = async {
                         let st = crate::store::MessageStore::open(&db)?;
@@ -1646,10 +1677,7 @@ impl<'a> TuiApp<'a> {
                     }
                     .await
                     .unwrap_or_else(|e| format!("{e}"));
-                    let _ = tx.send(BgEvent::ConsoleLine {
-                        thread_id: tid,
-                        text,
-                    });
+                    complete(text);
                 });
                 self.busy = true;
                 self.status = "Đang tóm tắt...".into();
@@ -1728,6 +1756,7 @@ impl<'a> TuiApp<'a> {
         false
     }
 
+    /// Submit a nonempty draft to the selected conversation or dispatch its slash command.
     fn send_current(&mut self) {
         let text = self.input_text.trim().to_string();
         if text.is_empty() {
@@ -1804,6 +1833,7 @@ impl<'a> TuiApp<'a> {
         self.status = "Đang gửi tin nhắn...".into();
     }
 
+    /// Dispatch the numbered reaction preset against the selected message.
     fn react_quick(&mut self, key: char) {
         let Some(idx) = key
             .to_digit(10)
@@ -1919,6 +1949,7 @@ impl<'a> TuiApp<'a> {
         self.run_confirm_in(action, std::path::Path::new("."));
     }
 
+    /// Dispatch a confirmed action, draining existing background work before local cleanup.
     fn run_confirm_in(&mut self, action: ConfirmAction, root: &std::path::Path) {
         match action.kind {
             ConfirmKind::Logout | ConfirmKind::WipeLocalData => {
@@ -1931,6 +1962,7 @@ impl<'a> TuiApp<'a> {
                 };
                 let logout = action.kind == ConfirmKind::Logout;
                 self.local_reset_pending = true;
+                self.reset_generation = self.reset_generation.wrapping_add(1);
                 let store = self.store.take();
                 let tasks = self
                     .background_tasks
@@ -1948,21 +1980,21 @@ impl<'a> TuiApp<'a> {
                     for task in tasks {
                         let _ = task.await;
                     }
-                    let result = tokio::task::spawn_blocking(move || -> Result<String> {
-                        // SQLite close/checkpoint belongs on the blocking worker too.
-                        drop(store);
-                        if logout {
-                            crate::account_manager::logout_account_in(&root, &uin)?;
-                            remove_owned_thread_caches(&root, &uin)?;
-                            Ok("Đã đăng xuất. Bấm 'q' để thoát.".into())
-                        } else {
-                            wipe_account_history_in(&root, &uin)?;
-                            Ok("Đã xoá dữ liệu tin nhắn cục bộ (session giữ nguyên).".into())
-                        }
-                    })
-                    .await
-                    .map_err(|error| error.to_string())
-                    .and_then(|result| result.map_err(|error| error.to_string()));
+                    let result =
+                        tokio::task::spawn_blocking(move || -> Result<LocalResetOutcome> {
+                            // SQLite close/checkpoint belongs on the blocking worker too.
+                            drop(store);
+                            if logout {
+                                remove_owned_thread_caches(&root, &uin)?;
+                                crate::account_manager::logout_account_in(&root, &uin)?;
+                                Ok(LocalResetOutcome::Complete)
+                            } else {
+                                wipe_account_history_in(&root, &uin)
+                            }
+                        })
+                        .await
+                        .map_err(|error| error.to_string())
+                        .and_then(|result| result.map_err(|error| error.to_string()));
                     let _ = tx.send(BgEvent::LocalResetDone { logout, result });
                 });
             }
@@ -1995,6 +2027,7 @@ impl<'a> TuiApp<'a> {
         }
     }
 
+    /// Route keys through the active terminal mode, allowing only quit requests during reset.
     fn handle_key(&mut self, code: KeyCode, mods: KeyModifiers) {
         if self.local_reset_pending {
             if (mods.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('c'))
@@ -2486,6 +2519,7 @@ impl<'a> TuiApp<'a> {
         changed
     }
 
+    /// Merge refreshed conversations into the local list and persist the sorted result.
     fn apply_refresh(&mut self, list: Vec<Thread>) {
         self.refresh_pins();
         if list.is_empty() {
@@ -2504,6 +2538,7 @@ impl<'a> TuiApp<'a> {
         self.persist_async();
     }
 
+    /// Apply queued results while filtering account updates during reset and after logout.
     fn check_background_events(&mut self) {
         while let Ok(event) = self.bg_rx.try_recv() {
             if self.local_reset_pending && !matches!(&event, BgEvent::LocalResetDone { .. }) {
@@ -2521,24 +2556,50 @@ impl<'a> TuiApp<'a> {
                 BgEvent::LocalResetDone { logout, result } => {
                     self.local_reset_pending = false;
                     self.poll_inflight = false;
+                    self.busy = false;
                     // Aborted sticker requests cannot send their completion events.
                     self.sticker.loading = false;
                     match result {
-                        Ok(status) => {
+                        Ok(outcome) => {
+                            self.reply_target = None;
+                            self.input_text.clear();
+                            self.slash_sel = 0;
+                            self.selected_msg = None;
+                            self.msg_scroll = 0;
+                            self.msg_ranges.clear();
+                            self.follow_tail = true;
+                            self.exit_find_mode();
+                            self.search.clear();
+                            self.search_mode = false;
+                            self.unread.clear();
                             if logout {
                                 self.session.logout();
                                 self.threads.clear();
-                                self.filtered.clear();
-                                self.list_state.select(None);
-                                self.unread.clear();
-                                self.selected_thread = 0;
-                                self.selected_msg = None;
+                                self.focus = Focus::Threads;
                             }
                             for thread in &mut self.threads {
                                 thread.messages.clear();
                                 thread.preview.clear();
+                                thread.time.clear();
+                                thread.unread = Default::default();
+                                thread.presentation.last_message_ts = 0;
+                                thread.presentation.last_message_id.clear();
+                                thread.presentation.last_sender.clear();
+                                thread.presentation.last_sender_id.clear();
+                                thread.presentation.last_outgoing = false;
                             }
-                            self.status = status;
+                            self.rebuild_filter();
+                            self.status = match outcome {
+                                LocalResetOutcome::Complete if logout => {
+                                    "Đã đăng xuất. Bấm 'q' để thoát.".into()
+                                }
+                                LocalResetOutcome::Complete => {
+                                    "Đã xoá dữ liệu tin nhắn cục bộ (session giữ nguyên).".into()
+                                }
+                                LocalResetOutcome::WipedWithCacheError(error) => format!(
+                                    "Đã xoá lịch sử cục bộ. Không thể xoá bộ nhớ đệm: {error}. Bấm 'w' để thử lại."
+                                ),
+                            };
                         }
                         Err(error) => {
                             self.status = format!("Không thể xoá dữ liệu cục bộ: {error}")
@@ -2648,7 +2709,14 @@ impl<'a> TuiApp<'a> {
                     self.sticker.stage = 0;
                     self.status = format!("Kho nhãn dán: {} bộ", self.sticker.packs.len());
                 }
-                BgEvent::ConsoleLine { thread_id, text } => {
+                BgEvent::ConsoleLine {
+                    thread_id,
+                    text,
+                    generation,
+                } => {
+                    if generation != self.reset_generation {
+                        continue;
+                    }
                     self.busy = false;
                     let now = crate::ui::clock();
                     let ts = unix_now_ms();
@@ -2724,6 +2792,10 @@ pub async fn run_tui(mut app: TuiApp<'_>) -> Result<()> {
     result
 }
 
+/// Draw the terminal and process input and polling until quit and any confirmed reset finish.
+///
+/// # Errors
+/// Returns an error if drawing or reading terminal input fails.
 async fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut TuiApp<'_>,
@@ -4330,8 +4402,13 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
         .split(popup_layout[1])[1]
 }
 
+/// Clear the account's thread preview cache and the legacy fallback cache during reset.
+///
+/// # Errors
+/// Returns an error if the account ID is invalid or a cache cannot be removed. Missing files are accepted.
 fn remove_owned_thread_caches(root: &std::path::Path, uin: &str) -> Result<()> {
     crate::account_manager::validate_uin(uin)?;
+    let mut first_error = None;
     for path in [
         root.join("accounts").join(format!("{uin}_threads.json")),
         root.join("threads_cache.json"),
@@ -4339,18 +4416,25 @@ fn remove_owned_thread_caches(root: &std::path::Path, uin: &str) -> Result<()> {
         match std::fs::remove_file(path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
         }
     }
-    Ok(())
+    first_error.map_or(Ok(()), |error| Err(error.into()))
 }
 
-fn wipe_account_history_in(root: &std::path::Path, uin: &str) -> Result<()> {
-    let store = crate::store::MessageStore::open_account_in(root, uin)?;
-    store
-        .conn
-        .execute_batch("BEGIN IMMEDIATE; DELETE FROM messages; DELETE FROM threads; COMMIT;")?;
-    remove_owned_thread_caches(root, uin)
+/// Wipe account history before attempting to remove preview caches.
+///
+/// # Errors
+/// Returns an error if the account store cannot be opened or the history transaction fails.
+fn wipe_account_history_in(root: &std::path::Path, uin: &str) -> Result<LocalResetOutcome> {
+    let mut store = crate::store::MessageStore::open_account_in(root, uin)?;
+    store.wipe_history()?;
+    Ok(match remove_owned_thread_caches(root, uin) {
+        Ok(()) => LocalResetOutcome::Complete,
+        Err(error) => LocalResetOutcome::WipedWithCacheError(error.to_string()),
+    })
 }
 
 #[path = "../tests/unit/tui.rs"]

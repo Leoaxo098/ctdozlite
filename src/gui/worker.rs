@@ -19,6 +19,7 @@ pub(super) fn session_matches_active(s: &Session) -> bool {
     !uin.is_empty() && uin == crate::account_manager::active_uin()
 }
 
+/// Clear the polling and expiry lists before a different account can use them.
 fn clear_account_thread_lists() {
     if let Ok(mut known) = KNOWN_THREADS.lock() {
         known.clear();
@@ -384,6 +385,7 @@ struct VoiceRecording {
 }
 
 impl Drop for VoiceRecording {
+    /// Remove temporary recording files even when an account transition cancels upload.
     fn drop(&mut self) {
         // Removal is best effort and also runs when an account switch cancels the upload.
         let _ = std::fs::remove_file(&self.path);
@@ -393,6 +395,7 @@ impl Drop for VoiceRecording {
     }
 }
 
+/// Queue a sync without prompting the phone, preserving the snapshot's original account scope.
 fn queue_automatic_phone_sync(scope: &GuiTx, uin: &str, threads: Vec<Thread>) {
     if let Some(tx) = WORKER_TX.get() {
         // The original scope travels with the snapshot in case a switch is queued ahead of it.
@@ -404,6 +407,8 @@ fn queue_automatic_phone_sync(scope: &GuiTx, uin: &str, threads: Vec<Thread>) {
     }
 }
 
+/// Route phone sync controls through the account task queue so a transition can
+/// cancel downloads and imports tied to the supplied session.
 fn queue_mobile_sync_controls(
     events: Vec<crate::chat::MobileSyncControlEvent>,
     session: &Session,
@@ -443,6 +448,40 @@ fn spawn_history_write<T: Send + 'static>(
     rx
 }
 
+#[derive(Clone)]
+struct ScopedHistoryWriter {
+    sender: tokio::sync::mpsc::UnboundedSender<Box<dyn FnOnce() + Send>>,
+}
+
+impl ScopedHistoryWriter {
+    fn new(writes: &mut tokio::task::JoinSet<()>) -> Self {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<Box<dyn FnOnce() + Send>>();
+        // The account task owns the sender. Aborting that task closes the queue, while
+        // the wipe still waits for the blocking jobs already submitted to the receiver.
+        writes.spawn(async move {
+            while let Some(write) = receiver.recv().await {
+                if let Err(error) = tokio::task::spawn_blocking(write).await {
+                    crate::logger::log_error("history::write", &error.to_string());
+                }
+            }
+        });
+        Self { sender }
+    }
+
+    async fn write<T: Send + 'static>(
+        &self,
+        write: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.sender.send(Box::new(move || {
+            // A cancelled account task may no longer need the result, but wipe waits for the write.
+            let _ = tx.send(write());
+        })).map_err(|_| anyhow::anyhow!("Không thể ghi lịch sử."))?;
+        rx.await?
+    }
+}
+
+/// Cancel history tasks and drain their blocking writes before local rows can be deleted.
 async fn stop_history_tasks(
     tasks: &mut tokio::task::JoinSet<()>,
     writes: &mut tokio::task::JoinSet<()>,
@@ -464,6 +503,31 @@ async fn restore_failed_switch(
     let _ = events.send(GuiEvent::AccountSwitchFailed(format!(
         "⚠️ Lỗi chuyển tài khoản: {error}"
     )));
+}
+
+async fn prepare_add_account(uin: &str, pending_notes: Vec<(String, String)>, events: &GuiTx) -> bool {
+    let uin = uin.to_owned();
+    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        if !pending_notes.is_empty() {
+            let mut store = crate::store::MessageStore::open_account(&uin)?;
+            for (thread_id, draft) in pending_notes {
+                store.set_group_note(&thread_id, &draft, chrono::Local::now().timestamp())?;
+            }
+        }
+        // The saved copy must be restorable before the active session is removed.
+        crate::account_manager::prepare_add_account_in(std::path::Path::new("."), &uin)?;
+        Ok(())
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.into()));
+    if let Err(error) = result {
+        // A disconnected UI can no longer display the failure.
+        let _ = events.send(GuiEvent::AddAccountFailed(format!(
+            "⚠️ Không lưu được phiên hiện tại: {error}"
+        )));
+        return false;
+    }
+    true
 }
 
 pub enum WorkerCmd {
@@ -694,7 +758,10 @@ pub enum WorkerCmd {
     /// then sign out without preserving credentials (`Forgot passcode` flow).
     ForgetLockAndSignOutAll,
     /// Preserve this account's saved session before opening login for another account.
-    BeginAddAccount,
+    /// Save the current account and pending group drafts before opening another login.
+    BeginAddAccount {
+        pending_notes: Vec<(String, String)>,
+    },
     /// Clear the account history database and thread cache without
     /// touching credentials. Separate from [`WorkerCmd::Logout`] by design (#21).
     WipeLocalData,
@@ -833,6 +900,18 @@ impl QueuedWorkerCommand {
             .is_none_or(|origin| origin == uin)
     }
 
+    fn reject(self, events: &GuiTx) {
+        if let Some(notice) = self.command.stale_notice() {
+            // Shutdown can close the receiver while stale work is being discarded.
+            let _ = events.send(notice);
+        }
+        if let WorkerCmd::SendVoice { voice_path, voice_dir, .. } = self.command {
+            drop(VoiceRecording { path: voice_path, dir: voice_dir });
+        }
+    }
+
+    /// Enforce the enqueue-time account at dispatch. Authentication can replace the
+    /// identity, and cleanup can proceed after the worker has cleared it.
     fn accepts_account(&self, current_uin: &str) -> bool {
         // Authentication replaces an identity; its enqueue-time epoch is checked first.
         if matches!(
@@ -843,7 +922,7 @@ impl QueuedWorkerCommand {
         }
         self.origin_matches(current_uin)
             || (current_uin.is_empty()
-                && matches!(self.command, WorkerCmd::Logout | WorkerCmd::BeginAddAccount))
+                && matches!(self.command, WorkerCmd::Logout | WorkerCmd::BeginAddAccount { .. }))
     }
 }
 
@@ -867,6 +946,7 @@ impl WorkerTx {
         }
     }
 
+    /// Bind future GUI commands to the account and generation now shown on screen.
     pub(super) fn set_visible_account(&self, uin: &str) {
         if let Ok(mut visible) = self.visible_account.lock() {
             *visible = (uin.to_string(), self.root_events.scoped());
@@ -880,6 +960,11 @@ impl WorkerTx {
         }
     }
 
+    /// Queue a command with the account and work scope visible to the GUI at enqueue time.
+    /// App-wide commands carry no account binding.
+    ///
+    /// # Errors
+    /// Returns an error if the visible-account lock is poisoned or the worker queue is closed.
     pub(super) fn send(
         &self,
         command: WorkerCmd,
@@ -917,6 +1002,10 @@ impl WorkerTx {
             .map_err(|_| tokio::sync::mpsc::error::SendError(()))
     }
 
+    /// Queue follow-up work with its original scope, silently skipping an obsolete scope.
+    ///
+    /// # Errors
+    /// Returns an error if the visible-account lock is poisoned or the worker queue is closed.
     fn send_if_current(
         &self,
         command: WorkerCmd,
@@ -948,7 +1037,8 @@ impl WorkerCmd {
                 | Self::DeleteForMe { .. }
                 | Self::RecallMessage { .. }
                 | Self::SendSticker { .. }
-                | Self::PickAndSendAttachment { .. }
+                | Self::SendAttachments { .. }
+                | Self::SendVoice { .. }
                 | Self::TriggerScreenshot
                 | Self::StartCall { .. }
                 | Self::AnswerCall { .. }
@@ -964,7 +1054,7 @@ impl WorkerCmd {
                 | Self::CancelScheduledMessage { .. }
                 | Self::SendScheduledMessageNow { .. }
                 | Self::Logout
-                | Self::BeginAddAccount
+                | Self::BeginAddAccount { .. }
                 | Self::WipeLocalData
                 | Self::SwitchAccount { .. }
                 | Self::PinThread { .. }
@@ -992,7 +1082,7 @@ impl WorkerCmd {
         matches!(
             self,
             Self::Logout
-                | Self::BeginAddAccount
+                | Self::BeginAddAccount { .. }
                 | Self::SwitchAccount { .. }
                 | Self::RequestQr
                 | Self::LoginPassword { .. }
@@ -1025,6 +1115,8 @@ impl WorkerCmd {
 
 pub(super) static WORKER_TX: std::sync::OnceLock<WorkerTx> = std::sync::OnceLock::new();
 
+/// Allow incoming transitions and app-wide commands to bypass deferred account work.
+/// Keep ordinary commands in FIFO order and retry the oldest when the queue is quiet.
 async fn next_worker_command(
     receiver: &mut tokio::sync::mpsc::UnboundedReceiver<QueuedWorkerCommand>,
     deferred: &mut std::collections::VecDeque<QueuedWorkerCommand>,
@@ -1047,6 +1139,8 @@ async fn next_worker_command(
     }
 }
 
+/// Return `Some(None)` for app-wide work. Account commands take a session snapshot
+/// when the lock is free and defer dispatch on `None`.
 fn try_command_snapshot(
     command: &WorkerCmd,
     live: &std::sync::Arc<tokio::sync::Mutex<Session>>,
@@ -1058,6 +1152,8 @@ fn try_command_snapshot(
     }
 }
 
+/// Keep ordinary actions on their dispatch-time session across account switches.
+/// Authentication and session maintenance share the live session.
 fn session_for_command(
     command: &WorkerCmd,
     snapshot: Option<&Session>,
@@ -1071,6 +1167,8 @@ fn session_for_command(
     live.clone()
 }
 
+/// Start a new event generation for authentication, ending the previous account's
+/// call and invalidating the thread list used by polling.
 fn authentication_events(
     command: &WorkerCmd,
     events: GuiTx,
@@ -1579,6 +1677,11 @@ pub(super) fn start_settings_writer(gui_tx: &GuiTx) {
     );
 }
 
+/// Register the GUI command sender and start the background runtime for session work.
+///
+/// # Panics
+/// Panics if the worker thread cannot start. Runtime initialization failure panics
+/// on the worker thread.
 pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: egui::Context) {
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<QueuedWorkerCommand>();
     let visible_uin = session
@@ -2362,9 +2465,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                     while history_writes.try_join_next().is_some() {}
                     while global_tasks.try_join_next().is_some() {}
                     if !queued.origin_is_current() {
-                        if let Some(notice) = queued.command.stale_notice() {
-                            let _ = gui_tx.send(notice);
-                        }
+                        queued.reject(&gui_tx);
                         continue;
                     }
                     // Login tasks can hold the session across network awaits. Cancel them
@@ -2384,9 +2485,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                     let current_uin = snapshot.as_ref().and_then(|snapshot| snapshot.login.as_ref())
                         .map(|login| login.uin.clone()).unwrap_or_default();
                     if !queued.accepts_account(&current_uin) {
-                        if let Some(notice) = queued.command.stale_notice() {
-                            let _ = gui_tx.send(notice);
-                        }
+                        queued.reject(&gui_tx);
                         continue;
                     }
                     let command_origin = queued.origin_uin.clone().unwrap_or_default();
@@ -2554,26 +2653,18 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 ));
                             });
                         }
-                        WorkerCmd::Logout | WorkerCmd::BeginAddAccount => {
-                            let adding_account = matches!(cmd, WorkerCmd::BeginAddAccount);
+                        WorkerCmd::Logout | WorkerCmd::BeginAddAccount { .. } => {
+                            let adding_account = matches!(cmd, WorkerCmd::BeginAddAccount { .. });
                             let cur_uin = departing_account_uin(&session.lock().await, &command_origin);
-                            if adding_account {
-                                let snapshot_uin = cur_uin.clone();
-                                let result = tokio::task::spawn_blocking(move || {
-                                    // Snapshot acc cũ vào accounts/ trước khi QR acc mới đè session.json (#1008).
-                                    crate::account_manager::prepare_add_account_in(
-                                        std::path::Path::new("."), &snapshot_uin,
-                                    )
-                                }).await.unwrap_or_else(|error| Err(error.into()));
-                                if let Err(error) = result {
-                                    let _ = gui_tx.send(GuiEvent::AddAccountPrepared {
-                                        result: Err(error.to_string()),
-                                    });
-                                    egui_ctx.request_repaint();
+                            // A cancelled session refresh must finish before we remove its active session file.
+                            account_tasks.abort_all();
+                            while account_tasks.join_next().await.is_some() {}
+                            if let WorkerCmd::BeginAddAccount { pending_notes } = cmd {
+                                // Snapshot acc cũ vào accounts/ trước khi QR acc mới đè session.json (#1008).
+                                if !prepare_add_account(&cur_uin, pending_notes, &gui_tx).await {
                                     continue;
                                 }
                             }
-                            account_tasks.abort_all();
                             abort_pending_login_tasks(
                                 &mut current_qr_task,
                                 &mut current_password_task,
@@ -2596,7 +2687,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let result = tokio::task::spawn_blocking(move || {
                                     crate::account_manager::logout_account(&cur_uin)
                                 }).await.unwrap_or_else(|error| Err(error.into()));
-                                let _ = gui_tx.send(GuiEvent::LoggedOut);
+                                let _ = gui_tx.send(GuiEvent::LoggedOut { previous_account: None });
                                 if let Err(error) = result {
                                     crate::logger::log_error("account::logout", &error.to_string());
                                     let _ = gui_tx.send(GuiEvent::StatusUpdate("Không thể xoá hết phiên đã lưu; vui lòng thử đăng xuất lại.".into()));
@@ -2688,8 +2779,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             if let Ok(mut known) = KNOWN_THREADS.lock() { known.clear(); }
                             let uin = current_uin.clone();
                             let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                                let store = crate::store::MessageStore::open_account(&uin)?;
-                                store.conn.execute_batch("BEGIN IMMEDIATE; DELETE FROM messages; DELETE FROM threads; COMMIT;")?;
+                                crate::store::MessageStore::open_account(&uin)?.wipe_history()?;
                                 crate::chat::save_threads_cache_for_account(&uin, &[]);
                                 Ok(())
                             }).await.unwrap_or_else(|error| Err(error.into()));
@@ -3797,15 +3887,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             }
                             crate::history_sync::CANCEL.store(false, Ordering::Relaxed);
                             let running_permit = RunningPermit(&crate::history_sync::RUNNING);
+                            let writer = ScopedHistoryWriter::new(&mut history_writes);
 
-                            let session_clone = command_session.clone();
+                            let s = command_session.lock().await.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tasks.spawn(async move {
                                 let _running_permit = running_permit;
-
-
-                                let s = session_clone.lock().await.clone();
                                 let uin = s
                                     .login
                                     .as_ref()
@@ -3835,7 +3923,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         messages: Vec::new(),
                                         ..Default::default()
                                     };
-                                    match crate::history_sync::sync_thread(&s, &mut t).await {
+                                    let persist_page = |uin: String, snapshot: Thread| {
+                                        let writer = writer.clone();
+                                        async move {
+                                            writer.write(move || crate::history_sync::persist_thread_snapshot(&uin, snapshot)).await
+                                        }
+                                    };
+                                    match crate::history_sync::sync_thread_with_writer(&s, &mut t, persist_page).await {
                                         Ok(n) => {
                                             added += n;
                                             if !t.messages.is_empty() {
@@ -3846,9 +3940,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     }
                                 }
                                 let db_path = crate::store::db_path_for_account(&uin);
-                                let uin_cache = uin.clone();
-                                if let Ok(updated_threads) = tokio::task::spawn_blocking(move || {
-                                    let mut updated_threads = crate::chat::load_threads_cache_for(&uin_cache);
+                                match writer.write(move || {
+                                    let mut updated_threads = crate::chat::load_threads_cache_for_account(&uin);
                                     crate::store::load_history_into_threads(
                                         &db_path,
                                         &mut updated_threads,
@@ -3863,14 +3956,15 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             updated_threads.push(synced);
                                         }
                                     }
-                                    crate::chat::save_threads_cache_for(&uin_cache, &updated_threads);
-                                    updated_threads
+                                    crate::chat::save_threads_cache_for_account(&uin, &updated_threads);
+                                    Ok(updated_threads)
                                 })
                                 .await
                                 {
-                                    if session_matches_active(&s) {
+                                    Ok(updated_threads) => {
                                         let _ = gui_tx_clone.send(GuiEvent::ThreadsUpdated(updated_threads));
                                     }
+                                    Err(error) => errors.push(error.to_string()),
                                 }
                                 if session_matches_active(&s) {
                                     let _ = gui_tx_clone.send(GuiEvent::SyncFinished {

@@ -66,6 +66,7 @@ fn switch_preserves_current_session_when_target_is_missing_or_wrong_owner() {
 }
 
 #[test]
+/// Verify that malformed account IDs leave the account directory empty.
 fn account_open_rejects_path_traversal_before_creating_files() {
     let root = root();
     for uin in ["", "../outside", "..\\outside", "C:outside", "user/a"] {
@@ -109,6 +110,7 @@ fn switch_claims_legacy_for_current_account_without_overwriting_canonical_histor
 }
 
 #[test]
+/// Exercise a switch with preexisting history for both accounts and an owned legacy database.
 fn switch_imports_owned_legacy_without_overwriting_canonical_history() {
     let root = root();
     session_file(&root.join("session.json"), "user-a");

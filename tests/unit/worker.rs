@@ -163,6 +163,11 @@ mod account_task_tests {
     }
 
     #[tokio::test]
+    /// Check that dispatched chat mutations retain the old account's credentials
+    /// after a switch and that the next QR login uses the live session.
+    ///
+    /// # Panics
+    /// Panics if the fixture session or task fails, or a command uses the wrong session.
     async fn dispatched_actions_keep_their_session_after_an_account_switch() {
         let mut snapshot = Session::new(false, false, false).unwrap();
         snapshot.zpw_sek = Some("fake-account-a".into());
@@ -218,6 +223,11 @@ mod account_task_tests {
     }
 
     #[test]
+    /// Check that dropped background work preserves the transition status while a
+    /// dropped user action receives feedback.
+    ///
+    /// # Panics
+    /// Panics if a background command gets a notice or a user action loses its notice.
     fn stale_background_work_is_quiet_but_user_mutations_get_a_notice() {
         let automatic = [
             WorkerCmd::PollMessages {
@@ -281,6 +291,11 @@ mod account_task_tests {
     }
 
     #[tokio::test]
+    /// Block a write after its async waiter is cancelled to check that the wipe still
+    /// waits for the blocking closure to finish.
+    ///
+    /// # Panics
+    /// Panics if the write cannot start or the drain completes before the write exits.
     async fn wipe_waits_for_non_abortable_history_writes() {
         let mut tasks = tokio::task::JoinSet::new();
         let mut writes = tokio::task::JoinSet::new();
@@ -332,5 +347,82 @@ mod account_task_tests {
         assert!(receiver.try_recv().unwrap().origin_is_current());
     }
 
+    #[test]
+    fn rejected_queued_voice_removes_recording_and_notifies_the_gui() {
+        let recording_dir = std::env::temp_dir().join(format!(
+            "ctdozlite-voice-{}",
+            crate::param_cipher::random_hex(8)
+        ));
+        std::fs::create_dir(&recording_dir).unwrap();
+        let recording_path = recording_dir.join("voice.mp3");
+        std::fs::write(&recording_path, b"sample recording").unwrap();
+        let (sender, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let (events, completions) = std::sync::mpsc::channel();
+        let root = GuiTx::new(events, egui::Context::default());
+        let tx = WorkerTx::new(sender, "account-a".into(), &root);
+        tx.send(WorkerCmd::SendVoice {
+            to_id: "peer-1".into(),
+            is_group: false,
+            voice_path: recording_path.clone(),
+            voice_dir: Some(recording_dir.clone()),
+            mime: "audio/mpeg".into(),
+            duration_secs: 1,
+        })
+        .unwrap();
+        root.advance_account();
+        let queued = commands.try_recv().unwrap();
+        assert!(!queued.origin_is_current());
+        queued.reject(&root);
+        assert!(!recording_path.exists());
+        assert!(!recording_dir.exists());
+        assert!(matches!(
+            completions.try_recv().unwrap().for_current_account(),
+            Some(GuiEvent::StatusUpdate(_))
+        ));
+    }
 
+    #[tokio::test]
+    async fn invalid_add_account_preparation_reports_failure_without_advancing_scope() {
+        let (events, completions) = std::sync::mpsc::channel();
+        let root = GuiTx::new(events, egui::Context::default());
+        let current = root.scoped();
+        assert!(!prepare_add_account("../invalid-account", Vec::new(), &current).await);
+        assert!(current.is_current());
+        assert!(matches!(
+            completions.try_recv().unwrap().for_current_account(),
+            Some(GuiEvent::AddAccountFailed(_))
+        ));
+        assert!(completions.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn wipe_waits_for_a_sync_write_submitted_by_a_running_account_task() {
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut writes = tokio::task::JoinSet::new();
+        let writer = ScopedHistoryWriter::new(&mut writes);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (finished_tx, mut finished_rx) = tokio::sync::oneshot::channel();
+        tasks.spawn(async move {
+            writer.write(move || {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                finished_tx.send(()).unwrap();
+                Ok(())
+            }).await.unwrap();
+        });
+        started_rx.await.unwrap();
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+        let drain = stop_history_tasks(&mut tasks, &mut writes);
+        tokio::pin!(drain);
+        assert!(std::future::Future::poll(
+            drain.as_mut(),
+            &mut std::task::Context::from_waker(std::task::Waker::noop()),
+        )
+        .is_pending());
+        release_tx.send(()).unwrap();
+        drain.await;
+        assert_eq!(finished_rx.try_recv(), Ok(()));
+    }
 }

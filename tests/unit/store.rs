@@ -1207,6 +1207,7 @@ mod tests {
     }
 
     #[test]
+    /// Exercise competing initial store opens against the same owned legacy data.
     fn concurrent_first_account_opens_import_legacy_history_once() {
         let root = std::env::temp_dir().join(format!(
             "ctdozlite-concurrent-import-{}-{}",
@@ -1285,3 +1286,33 @@ mod tests {
 
 
 }
+
+    /// Ensure the wipe removes derived message content and preserves the import marker.
+    #[test]
+    fn history_wipe_removes_related_content_but_keeps_migration_metadata() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        store.conn.execute_batch(
+            "INSERT INTO threads(thread_id) VALUES ('thread-1');
+             INSERT INTO messages(msg_id, thread_id, text) VALUES ('msg-1', 'thread-1', 'current');
+             INSERT INTO message_edits(msg_id, old_text) VALUES ('msg-1', 'old text');
+             INSERT INTO message_reminders(text_preview) VALUES ('reminder text');
+             INSERT INTO saved_items(msg_id, note) VALUES ('msg-1', 'saved text');
+             INSERT INTO drafts(thread_id, text) VALUES ('thread-1', 'draft');
+             INSERT INTO thread_vanish VALUES ('thread-1', 3600, 100);
+             INSERT INTO account_store_metadata VALUES ('legacy_imported', '1');"
+        ).unwrap();
+        store.wipe_history().unwrap();
+        let remaining: i64 = store.conn.query_row(
+            "SELECT (SELECT count(*) FROM threads) + (SELECT count(*) FROM messages)
+                  + (SELECT count(*) FROM message_edits) + (SELECT count(*) FROM message_reminders)
+                  + (SELECT count(*) FROM saved_items) + (SELECT count(*) FROM drafts)
+                  + (SELECT count(*) FROM thread_vanish)",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(remaining, 0);
+        let marker: String = store.conn.query_row(
+            "SELECT value FROM account_store_metadata WHERE key = 'legacy_imported'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(marker, "1");
+    }

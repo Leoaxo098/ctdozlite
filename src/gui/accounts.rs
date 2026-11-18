@@ -21,6 +21,7 @@ impl SavedAccountsState {
         self.deleting = false;
     }
 
+    /// Reserve a request ID only when no request is pending and the cache needs loading.
     pub fn request(&mut self) -> Option<u64> {
         if self.loaded || self.pending.is_some() {
             return None;
@@ -42,6 +43,8 @@ impl SavedAccountsState {
         self.deleting
     }
 
+    /// Accept only the pending request's result. Both success and failure settle the
+    /// cache until the next invalidation, so repainting cannot trigger automatic retries.
     pub fn finish(&mut self, request_id: u64, result: Result<Vec<AccountProfile>, String>) -> bool {
         if self.pending != Some(request_id) {
             return false;

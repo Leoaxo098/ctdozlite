@@ -122,6 +122,11 @@ mod tests {
     }
 
     #[test]
+    /// Exercise a stalled GUI across all supported streams and verify that draining
+    /// the mailbox allows the next frame to schedule a new wake.
+    ///
+    /// # Panics
+    /// Panics if the stream limit, frame coalescing or wake behavior regresses.
     fn video_mailbox_keeps_only_latest_frame_per_bounded_stream_when_ui_stalls() {
         let (tx, rx) = std::sync::mpsc::channel();
         let sender = super::GuiTx::new(tx, eframe::egui::Context::default());
@@ -249,6 +254,11 @@ mod tests {
     }
 
     #[test]
+    /// Verify that repeated removal of one peer replaces that peer's pending frame
+    /// with a single texture removal, while an earlier call's request is discarded.
+    ///
+    /// # Panics
+    /// Panics if stale removal is accepted or the GUI receives an unexpected mailbox update.
     fn video_mailbox_coalesces_peer_removal_and_rejects_old_call_removal() {
         let (tx, rx) = std::sync::mpsc::channel();
         let sender = super::GuiTx::new(tx, eframe::egui::Context::default());

@@ -5,6 +5,11 @@ use running_permit::RunningPermit;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[tokio::test]
+    /// Exercise cancellation both before and after the task starts so the running
+    /// guard is released even if the task never reaches its first poll.
+    ///
+    /// # Panics
+    /// Panics if the task cannot signal startup or cancellation leaves the guard set.
     async fn running_permit_resets_after_task_cancellation() {
         static RUNNING: AtomicBool = AtomicBool::new(false);
         for wait_for_start in [false, true] {

@@ -996,7 +996,10 @@ pub enum GuiEvent {
         msg_id: String,
         err: String,
     },
-    LoggedOut,
+    /// A completed sign-out, with the saved account to return to during add-account login.
+    LoggedOut { previous_account: Option<String> },
+    /// The active account could not be saved before opening the add-account login screen.
+    AddAccountFailed(String),
     AddAccountPrepared { result: Result<(), String> },
     HistoryReachedStart(String),
     /// An account that is signed in but not shown received new messages.
@@ -1733,6 +1736,8 @@ impl GuiTx {
         }
     }
 
+    /// Discard pending frames and request texture cleanup. A scoped reset only applies
+    /// while both its account and call generation are current.
     fn reset_video_generation(&self, generation: Option<u64>) {
         let mut state = self
             .video_frames
@@ -1755,6 +1760,8 @@ impl GuiTx {
         self.notify_video_frames(&mut state);
     }
 
+    /// Wake the GUI once per mailbox drain. Returns false and drops pending updates
+    /// if the GUI receiver has closed.
     fn notify_video_frames(&self, state: &mut VideoFrameState) -> bool {
         if state.notification_pending {
             return true;
@@ -1803,6 +1810,7 @@ impl GuiTx {
 }
 
 impl GuiEvent {
+    /// Unwrap account-scoped events only if every enclosing generation is still current.
     pub(crate) fn for_current_account(self) -> Option<Self> {
         match self {
             Self::AccountScoped {
@@ -2437,6 +2445,10 @@ fn thread_texts(threads: &[Thread]) -> impl Iterator<Item = &str> {
 }
 
 impl ZaloGuiApp {
+    /// Restore the desktop settings and initial account view, then start background processing.
+    ///
+    /// # Panics
+    /// Panics if the session worker thread cannot be spawned.
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         mut session: Session,
@@ -3368,6 +3380,8 @@ impl ZaloGuiApp {
         self.request_scheduled_items(false);
     }
 
+    /// Refresh the displayed account's schedule through the worker, optionally reporting
+    /// sent items. Clear the view when no valid account owns the request.
     fn request_scheduled_items(&mut self, notify_sent: bool) {
         if crate::account_manager::validate_uin(&self.user_uin).is_err() {
             self.scheduled_items.clear();
@@ -3602,6 +3616,7 @@ impl ZaloGuiApp {
     /// socket control events (`pin_message` / `unpin_topic`) instead.
     fn maybe_refresh_board_pins(&mut self) {}
 
+    /// Publish current thread metadata for polling and queue an account-owned disk snapshot.
     fn persist_threads_async(&self) {
         self.publish_known_threads();
         if self.user_uin.is_empty() {
@@ -3925,6 +3940,8 @@ impl ZaloGuiApp {
         }
     }
 
+    /// Apply available worker events to the active view without waiting for new events.
+    /// Discard completions from obsolete account generations before handling them.
     fn check_events(&mut self, ctx: &egui::Context) {
         #[cfg(windows)]
         if self.windows_quit_ready {
@@ -4610,7 +4627,12 @@ impl ZaloGuiApp {
                             "Đang đăng nhập lại; lịch sử đã lưu vẫn có thể xem được.".into();
                     }
                 }
-                GuiEvent::LoggedOut => {
+                GuiEvent::AddAccountFailed(error) => {
+                    self.pending_add_account_uin = None;
+                    self.resume_account_work(error);
+                },
+                GuiEvent::LoggedOut { previous_account } => {
+                    self.pending_add_account_uin = previous_account;
                     self.reaction_inbox = Default::default();
                     self.input_message.clear();
                     self.replying_to = None;
@@ -4660,6 +4682,9 @@ impl ZaloGuiApp {
                     // Rebuild the vanish watch from the restored account's threads (#875).
                     self.refresh_vanish_watch();
                     self.active_call = None;
+                    self.scheduled_items.clear();
+                    self.schedule_editing_id = None;
+                    self.schedule_modal_open = false;
                     self.refresh_scheduled_items();
                     self.reaction_inbox = Default::default();
                     self.incoming_popup = None;
@@ -7923,7 +7948,8 @@ impl ZaloGuiApp {
         // background listening while the worker opens another login.
         self.pending_add_account_uin = Some(self.user_uin.clone());
         self.status_msg = "Đang lưu phiên tài khoản…".into();
-        if tx.send(WorkerCmd::BeginAddAccount).is_err() {
+        let pending_notes = self.group_note_edited_at.keys().map(|id| (id.clone(), self.group_note_drafts.get(id).cloned().unwrap_or_default())).collect();
+        if tx.send(WorkerCmd::BeginAddAccount { pending_notes }).is_err() {
             self.pending_add_account_uin = None;
             self.status_msg = "Không thể lưu phiên tài khoản.".into();
             self.show_toast("Không thể lưu phiên tài khoản.");
@@ -7946,6 +7972,8 @@ impl ZaloGuiApp {
         }
     }
 
+    /// Rebind background work after a transition leaves the displayed account in place.
+    /// Refresh account-dependent views before showing the transition status.
     fn resume_account_work(&mut self, status: String) {
         self.saved_accounts.invalidate();
         if let Some(tx) = WORKER_TX.get() {
@@ -8286,6 +8314,8 @@ pub fn tray_notification_body(mask_notifications: bool, body: &str) -> &str {
 }
 
 // Cached-history mode can look logged in while authentication is still pending.
+/// Allow cached history to accompany a session only when a nonempty displayed owner
+/// matches the authenticated account. Cached-history mode can precede authentication.
 fn same_history_owner(displayed_uin: &str, authenticated_uin: &str) -> bool {
     !displayed_uin.is_empty() && displayed_uin == authenticated_uin
 }

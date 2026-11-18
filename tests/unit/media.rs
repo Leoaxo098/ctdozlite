@@ -10,15 +10,32 @@ mod tests {
     #[test]
     fn device_refresh_completion_allows_the_next_enumeration_to_start() {
         let enumeration = Mutex::new(());
-        let pending = AtomicBool::new(true);
-        finish_device_refresh(enumeration.lock().unwrap(), || {
-            pending.store(false, Ordering::Release);
-            assert!(!pending.swap(true, Ordering::AcqRel));
-            assert!(
-                enumeration.try_lock().is_ok(),
-                "a refresh requested after completion must be able to acquire enumeration"
-            );
+        let pending = AtomicBool::new(false);
+        let mut first = DeviceRefresh::try_start(&enumeration, &pending).unwrap();
+        assert!(DeviceRefresh::try_start(&enumeration, &pending).is_none());
+        assert!(pending.load(Ordering::Acquire));
+        first.finish();
+        assert!(!pending.load(Ordering::Acquire));
+        let second = DeviceRefresh::try_start(&enumeration, &pending).unwrap();
+        drop(first);
+        assert!(pending.load(Ordering::Acquire));
+        drop(second);
+        assert!(!pending.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn device_refresh_recovers_after_unwinding_with_the_lock() {
+        let enumeration = Mutex::new(());
+        let pending = AtomicBool::new(false);
+        let result = std::panic::catch_unwind(|| {
+            let _refresh = DeviceRefresh::try_start(&enumeration, &pending).unwrap();
+            panic!("simulated driver panic");
         });
+        assert!(result.is_err());
+        assert!(!pending.load(Ordering::Acquire));
+        assert!(enumeration.is_poisoned());
+        assert!(DeviceRefresh::try_start(&enumeration, &pending).is_some());
+        assert!(!enumeration.is_poisoned());
     }
 
     #[test]
@@ -40,8 +57,9 @@ mod tests {
             make_stream(13, false, false),
             make_stream(11, false, true),
         ];
-        assert_eq!(video_pli_targets(10, false, &streams), vec![11]);
-        assert_eq!(video_pli_targets(10, true, &streams), vec![10, 11]);
+        assert_eq!(video_pli_targets(10, 11, false, &streams), vec![11]);
+        assert_eq!(video_pli_targets(10, 11, true, &streams), vec![10, 11]);
+        assert_eq!(video_pli_targets(0, 11, true, &streams), vec![11]);
     }
 
     #[test]
@@ -54,6 +72,7 @@ mod tests {
     }
 
     #[test]
+    /// Verify the first valid unit after a discontinuity can seed decoder recovery.
     fn first_recovery_unit_survives_sequence_loss_and_timestamp_change() {
         for next_sequence in [2_u16, 3] {
             let mut ingress = crate::video::ingress::VideoIngress::default();
@@ -130,6 +149,7 @@ mod tests {
     }
 
     #[test]
+    /// Exercise native codec recovery through packetization, sequence wrap and fragment loss.
     fn native_codec_roundtrips_zalo_fragments_and_recovers_after_loss() {
         use crate::video::{
             codec::{VideoDecoder, VideoEncoder},
