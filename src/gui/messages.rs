@@ -690,7 +690,6 @@ pub(super) fn read_clipboard_image_to_png(
                 return None;
             }
 
-            // 1. Try raw PNG stream first (preserves exact RGBA and avoids DIB header quirks)
             for fmt in [cf_png, cf_mime_png] {
                 if fmt != 0 && IsClipboardFormatAvailable(fmt) != 0 {
                     let hmem = GetClipboardData(fmt);
@@ -2425,7 +2424,6 @@ pub(super) fn render_message_body(
         ui.add_space(4.0);
     }
 
-    // 2. Optional compact thumbnail directly inside the bubble (no nested card box)
     if let Some(thumb_url) = msg.link_thumb.as_deref().filter(|u| !u.is_empty()) {
         let key = format!("thumb_{}", crate::crypto::md5_hex(thumb_url));
         let is_remote = thumb_url.starts_with("http://") || thumb_url.starts_with("https://");
@@ -2465,7 +2463,6 @@ pub(super) fn render_message_body(
         }
     }
 
-    // 3. Bold Title (exact Zalo PC style: no globe icon, no vertical accent bar, no nested border)
     let header_title = msg
         .link_title
         .as_deref()
@@ -2493,7 +2490,6 @@ pub(super) fn render_message_body(
         let _ = open_external_url(&url);
     }
 
-    // 4. Optional short description (only if concise and distinct)
     let desc_opt = msg
         .link_desc
         .as_deref()
@@ -3935,7 +3931,6 @@ fn render_doc_card(
     let (icon, kind_label) = attachment_kind_label(kind);
     let mut action = None;
 
-    // 1. Header: 40x40 Icon Badge on left + File Name & Metadata on right
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(10.0, 0.0);
         let (badge_rect, _) = ui.allocate_exact_size(Vec2::new(40.0, 40.0), Sense::hover());
@@ -3995,7 +3990,6 @@ fn render_doc_card(
 
     ui.add_space(8.0);
 
-    // 2. Action buttons: harmonious dimensions, matching rounding and styling
     let secondary_btn_fill = if pal.is_dark {
         Color32::from_rgba_unmultiplied(255, 255, 255, 14)
     } else {
@@ -6049,7 +6043,6 @@ pub(super) fn bubble_context_menu(
                         }
                     }
 
-                    // 7. Nếu là file / video / voice: Lưu tập tin (+ Nghe thoại cho voice)
                     if !vanished && is_zalo_file_or_video_message(msg) {
                         if let Some(url) = msg.link_url.as_deref().filter(|u| !u.is_empty()) {
                             let resolved_name = crate::chat::resolve_attachment_file_name(
@@ -6714,7 +6707,6 @@ pub(super) fn render_hover_reaction_bar(
                             action = Some(BubbleAction::Forward);
                         }
 
-                        // 3. More Options (`...` -> crisp vector dots, opens full message menu)
                         let (m_rect, m_resp) =
                             ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
                         if m_resp.hovered() {

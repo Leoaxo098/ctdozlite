@@ -1,8 +1,6 @@
 use super::*;
 
-// ---------------------------------------------------------------------------
 // Sticker Presets & State Types
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StickerTab {
@@ -983,7 +981,6 @@ impl ZaloGuiApp {
 
                 ui.add_space(3.0);
 
-                // 1b. Pinned / Featured Pack Strip (10+ packs + any pack opened from the Store)
                 egui::ScrollArea::horizontal()
                     .id_salt("sticker_pack_tabs_scroll")
                     .show(ui, |ui| {

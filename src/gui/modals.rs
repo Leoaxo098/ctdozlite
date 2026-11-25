@@ -698,7 +698,6 @@ impl ZaloGuiApp {
         }
         let screen = ctx.screen_rect();
 
-        // 1. Native desktop corner mini popup (`show_viewport_immediate`, zero PowerShell latency)
         let mut jump_to_tid: Option<String> = None;
         let mut quick_reply_send: Option<(String, bool, String)> = None;
         let mut close_popup = false;
@@ -4525,7 +4524,6 @@ impl ZaloGuiApp {
                                                     ui.set_min_width(card_avail_w);
                                                     ui.set_max_width(card_avail_w);
 
-                                                    // 1) Header Row: App Icon + Title/Status + Action Button on the right
                                                     ui.horizontal(|ui| {
                                                         let (icon_r, _) = ui.allocate_exact_size(
                                                             Vec2::splat(44.0),
@@ -4811,7 +4809,6 @@ impl ZaloGuiApp {
                                                         );
                                                     }
 
-                                                    // 3) Concise Changelog Summary (bullet items only, no images/tables)
                                                     if let Some(ref info) = info_opt {
                                                         let bullets = extract_concise_changelog(
                                                             &info.release_notes,
@@ -5256,7 +5253,6 @@ impl ZaloGuiApp {
                         ui.separator();
                         ui.add_space(10.0);
 
-                        // 2. App Logo + Release Title + Version Transition Pill + Metadata
                         ui.horizontal(|ui| {
                             let (icon_r, _) =
                                 ui.allocate_exact_size(Vec2::splat(46.0), Sense::hover());
@@ -5334,7 +5330,6 @@ impl ZaloGuiApp {
                             });
                         });
 
-                        // 3. Scrollable Release Notes Box (padded top & bottom so text is never clipped)
                         let bullets = extract_concise_changelog(&info.release_notes);
                         if !bullets.is_empty() {
                             ui.add_space(12.0);
@@ -5417,7 +5412,6 @@ impl ZaloGuiApp {
                             );
                         }
 
-                        // 4. Bottom Action Bar (Crisp high-contrast emerald primary button)
                         ui.add_space(14.0);
                         ui.horizontal(|ui| {
                             if info.download_url.is_some() && info.asset_name.is_some() {
@@ -6495,7 +6489,6 @@ impl ZaloGuiApp {
 
             let vp_w = vp_ctx.screen_rect().width();
 
-            // 1. TOP TOOLBAR PANEL: Badge · Mic · Camera · Refresh (vertically centered, responsive width)
             egui::TopBottomPanel::top("call_vp_top_panel")
                 .resizable(false)
                 .exact_height(60.0)
@@ -6794,7 +6787,6 @@ impl ZaloGuiApp {
                     });
                 });
 
-            // 2. BOTTOM STATUS PILL + ACTION DOCK PANEL (never clipped at bottom edge)
             let bottom_panel_h = if has_err {
                 142.0
             } else if call.is_incoming_ringing {
@@ -7303,7 +7295,6 @@ impl ZaloGuiApp {
                                         }
                                     }
 
-                                    // 2) Prominent Circular Red Hangup Button (dead-center of window)
                                     let (end_r, end_resp) =
                                         ui.allocate_exact_size(Vec2::splat(56.0), Sense::click());
                                     ui.painter().circle_filled(
@@ -7721,7 +7712,6 @@ impl ZaloGuiApp {
                 }
             }
 
-            // 3. CENTRAL VIDEO / AVATAR STAGE PANEL (uses exact remaining height between top & bottom panels)
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::none()
@@ -9144,7 +9134,6 @@ impl ZaloGuiApp {
         viewer.pan.x = viewer.pan.x.clamp(-max_pan_x, max_pan_x);
         viewer.pan.y = viewer.pan.y.clamp(-max_pan_y, max_pan_y);
 
-        // 1. Unified Clipped Stage Canvas (never uses a floating Area at img_pos so it NEVER shifts left!)
         egui::Area::new(Id::new("image_viewer_backdrop"))
             .order(egui::Order::Foreground)
             .constrain(false)
@@ -9337,7 +9326,6 @@ impl ZaloGuiApp {
                     }
                 }
             });
-        // 3. Clean Unified Top Toolbar Bar (docked under custom title bar, matching Atom One Dark pal.bg_sidebar)
         let clean_title = {
             let mut t = viewer.title.trim().trim_start_matches(lucide::IMAGE).trim();
             if let Some(paren_idx) = t.rfind(" (") {
@@ -10374,7 +10362,6 @@ impl ZaloGuiApp {
     }
 
     pub(super) fn render_contacts_page(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
-        // 1. Left Contacts Menu Sidebar (300px, matching Zalo PC Danh bạ screenshot)
         egui::SidePanel::left("contacts_left_sidebar")
             .resizable(false)
             .exact_width(300.0)
@@ -11219,7 +11206,6 @@ impl ZaloGuiApp {
     }
 
     fn render_feed_timeline_column(&mut self, ui: &mut egui::Ui, pal: &ThemePalette, col_w: f32) {
-        // 1. Selected Friend Header Banner (if filtering by a specific friend)
         if let Some(prof) = self.feed_profile.clone() {
             let (prof_name, prof_ava) = resolve_feed_author_identity(
                 &prof.uid,

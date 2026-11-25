@@ -256,6 +256,7 @@ impl ZaloGuiApp {
         }
         let left_rail_w = if is_narrow_w { 52.0 } else { 62.0 };
 
+        // 1. LEFT NAVIGATION RAIL (Replaces top bar & bottom bar)
         egui::SidePanel::left("left_nav_rail")
             .resizable(false)
             .exact_width(left_rail_w)
@@ -3013,7 +3014,6 @@ impl ZaloGuiApp {
                         let drawer_rect = ui.max_rect();
                         ui.set_clip_rect(drawer_rect);
                         ui.set_max_width(drawer_w);
-                        // 0. Top Header ("Thông tin nhóm" / "Thông tin hội thoại") matching native Zalo
                         egui::Frame::none()
                             .fill(pal.bg_sidebar)
                             .inner_margin(Margin::symmetric(16.0, 13.0))
@@ -5648,7 +5648,6 @@ impl ZaloGuiApp {
                             .copied()
                             .unwrap_or(crate::chat::FriendshipStatus::Unknown)
                     };
-                    // 1. Clean Conversation Header Bar (No raw 19-digit ID, no bulky sync button)
                     egui::Frame::none()
                         .fill(pal.bg_sidebar)
                         .inner_margin(Margin::symmetric(if header_narrow { 10.0 } else { 18.0 }, 11.0))
@@ -6232,7 +6231,6 @@ impl ZaloGuiApp {
                                 });
                             });
                         });
-                    // 1a. Stranger / Pending Friend Request Banner (matching Zalo PC's top relationship bar)
                     if !is_group
                         && !is_cloud_thread
                         && !is_system_thread
@@ -6411,7 +6409,6 @@ impl ZaloGuiApp {
                                 }
                             });
                     }
-                    // 1b. Pinned Message Banner (hidden: parked until server sync is fully supported to avoid mock display)
                     let pinned_msg_info: Option<(usize, String, String)> = None;
 
                     let mut unpin_idx: Option<usize> = None;
@@ -6594,7 +6591,6 @@ impl ZaloGuiApp {
                             });
                     }
 
-                    // 1d. In-Conversation Message Search Bar (`self.in_chat_search_open`)
                     if self.in_chat_search_open {
                         // Consume Escape so it does not also clear the attachment queue below.
                         if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
@@ -7865,12 +7861,10 @@ impl ZaloGuiApp {
                                 });
                             });
                     } else {
-                    // 3. Optional Sticker Picker Drawer (animated height coordination)
                     if sticker_picker_t > 0.01 {
                         self.render_sticker_picker(ui, &thread_id, is_group, pal);
                     }
 
-                    // 3b. Reply banner (quoted message preview above the composer)
                     if self.replying_to.is_some() {
                         let mut cancel = false;
                         if let Some(q) = &self.replying_to {
@@ -8088,7 +8082,6 @@ impl ZaloGuiApp {
                             }
                         }
                     }
-                    // 3c. Pending attachment strip (`Ctrl+V` / `Shift+Insert`, drag-and-drop, pickers)
                     if is_clipboard_paste_triggered(ctx) && self.paste_clipboard_attachments(ctx) {
                         // Swallow the text Paste event so the composer does not also receive a file path.
                         ctx.input_mut(|i| {
@@ -8282,7 +8275,6 @@ impl ZaloGuiApp {
                         }
                     }
 
-                    // 4. Bottom Message Composer Bar — Zalo PC 2-row style (Toolbar strip + Full-width Input & Send)
                     let comp_outer_w = ui.available_width();
                     let composer_frame = egui::Frame::none()
                         .fill(pal.bg_sidebar)
@@ -9245,7 +9237,6 @@ impl ZaloGuiApp {
                                 });
                         });
 
-                    // 4a. Floating Mention Suggestion Popover (`egui::Area`, rendered AFTER composer bar)
                     let mut click_chosen_mention = None;
                     if !mention_candidates.is_empty() {
                         if let Some(chosen) = self.render_mention_suggestion_popover(

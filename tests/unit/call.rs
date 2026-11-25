@@ -41,6 +41,7 @@ mod tests {
     }
 
     #[test]
+    /// Reject delayed answers for a replacement invite or an obsolete account.
     fn pending_answer_requires_same_call_and_current_account() {
         let (tx, _rx) = std::sync::mpsc::channel();
         let root = crate::gui::GuiTx::new(tx, eframe::egui::Context::default());
@@ -127,6 +128,7 @@ mod tests {
     }
 
     #[test]
+    /// Verify per-member fallback sends direct cancellation for audio and video.
     fn fallback_group_dial_cancels_primary_as_a_direct_leg() {
         for is_video in [false, true] {
             let mut state = pending_test_call();

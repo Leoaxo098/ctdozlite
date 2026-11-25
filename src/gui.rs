@@ -1386,7 +1386,6 @@ pub(crate) struct AppSettings {
     selected_mic_device: String,
     selected_camera_device: String,
     mic_gain_percent: u32,
-    // 8. Quản lý hội thoại (Context menu: Ghim, Phân loại, Tắt thông báo, Ẩn)
     pinned_threads: Vec<String>,
     muted_threads: HashMap<String, i64>,
     hidden_threads: HashSet<String>,
@@ -6875,6 +6874,7 @@ impl ZaloGuiApp {
     }
 }
 
+// Screen Renderers
 
 impl ZaloGuiApp {
     fn resize_cursor_for(dir: egui::ResizeDirection) -> CursorIcon {
@@ -7532,7 +7532,6 @@ impl ZaloGuiApp {
                     });
                 });
 
-                // 3. Interactive drag / double-click region covering everything left of the control buttons
                 let drag_rect = Rect::from_min_max(
                     bar_rect.min,
                     Pos2::new((buttons_left_x - 2.0).max(bar_rect.left() + 40.0), bar_rect.max.y),

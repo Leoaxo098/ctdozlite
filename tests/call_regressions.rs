@@ -591,6 +591,7 @@ fn zrtp_group_init_ping_and_end_packet_headers_match_zalocall_exe() {
 }
 
 #[tokio::test]
+/// Verify a same-account answer on another device closes the local ringing call.
 async fn callee_dismisses_ringing_when_answered_on_another_device() {
     let (tx, rx) = std::sync::mpsc::channel();
     let egui_ctx = eframe::egui::Context::default();
@@ -678,6 +679,7 @@ async fn callee_dismisses_ringing_when_answered_on_another_device() {
 }
 
 #[tokio::test]
+/// Verify a benign status update leaves the incoming call available to answer.
 async fn callee_ignores_benign_status_5_while_ringing() {
     let (tx, rx) = std::sync::mpsc::channel();
     let egui_ctx = eframe::egui::Context::default();

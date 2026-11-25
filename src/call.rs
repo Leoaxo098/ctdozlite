@@ -1185,9 +1185,9 @@ impl PureRustCallState {
     fn matches_pending_answer(
         &self,
         identity: (i64, std::time::Instant),
-        events: &crate::gui::GuiTx,
+        account_current: bool,
     ) -> bool {
-        events.is_current()
+        account_current
             && !self.is_caller
             && !self.is_connected
             && (self.call_id, self.started_at) == identity
@@ -1239,13 +1239,13 @@ fn can_upgrade_call_media(st: &PureRustCallState) -> bool {
 /// Install an outgoing call only while its account, dial generation and slot still match.
 async fn try_install_dialed_call(
     active: &Mutex<Option<PureRustCallState>>,
-    events: &crate::gui::GuiTx,
+    account_current: impl Fn() -> bool,
     dial_epoch: &std::sync::atomic::AtomicU64,
     expected_epoch: u64,
     state: PureRustCallState,
 ) -> Option<PureRustCallState> {
     let mut active = active.lock().await;
-    if !events.is_current()
+    if !account_current()
         || dial_epoch.load(std::sync::atomic::Ordering::SeqCst) != expected_epoch
         || active.is_some()
     {
@@ -2285,8 +2285,21 @@ pub fn build_callee_extend_data(
     format!("{extend_obj}\n")
 }
 
+/// Account snapshot and event generation carried together across queued call actions.
+#[derive(Clone)]
+pub(crate) struct CallAccountContext {
+    session: Session,
+    events: crate::gui::GuiTx,
+}
+
+impl CallAccountContext {
+    pub(crate) fn new(session: Session, events: crate::gui::GuiTx) -> Self {
+        Self { session, events: events.for_call() }
+    }
+}
+
 enum CallEngineCmd {
-    AccountCommand(Box<(Session, crate::gui::GuiTx, CallEngineCmd)>),
+    AccountCommand(Box<(CallAccountContext, CallEngineCmd)>),
     MakeCall {
         partner_id: String,
         partner_name: String,
@@ -2305,7 +2318,7 @@ enum CallEngineCmd {
         user_ids: Vec<String>,
     },
     EndCall {
-        context: Option<Box<(Session, crate::gui::GuiTx)>>,
+        context: Option<Box<CallAccountContext>>,
     },
     ControlEvent(Value),
 }
@@ -2313,7 +2326,7 @@ enum CallEngineCmd {
 #[derive(Clone)]
 pub struct CallBridge {
     cmd_tx: mpsc::UnboundedSender<CallEngineCmd>,
-    account_context: Option<Arc<(Session, crate::gui::GuiTx)>>,
+    account_context: Option<Arc<CallAccountContext>>,
 }
 
 impl CallBridge {
@@ -2337,7 +2350,8 @@ impl CallBridge {
             while let Some(cmd) = cmd_rx.recv().await {
                 let (cmd, session, gui_tx) = match cmd {
                     CallEngineCmd::AccountCommand(context) => {
-                        let (snapshot, events, command) = *context;
+                        let (context, command) = *context;
+                        let CallAccountContext { session: snapshot, events } = context;
                         if !events.is_current()
                             && !matches!(&command, CallEngineCmd::EndCall { .. })
                         {
@@ -2816,7 +2830,7 @@ impl CallBridge {
                                             .ok();
                                         if let Some(orphaned) = try_install_dialed_call(
                                             &active_clone,
-                                            &gui_tx_clone,
+                                            || gui_tx_clone.is_current(),
                                             &dial_epoch_clone,
                                             expected_epoch,
                                             state,
@@ -3102,7 +3116,7 @@ impl CallBridge {
                             };
                             if let Some(orphaned) = try_install_dialed_call(
                                 &active_clone,
-                                &gui_tx_clone,
+                                || gui_tx_clone.is_current(),
                                 &dial_epoch_clone,
                                 expected_epoch,
                                 state,
@@ -3151,7 +3165,7 @@ impl CallBridge {
                                     .await
                                     .as_ref()
                                     .map(|s| {
-                                        s.matches_pending_answer(identity, &gui_tx_clone)
+                                        s.matches_pending_answer(identity, gui_tx_clone.is_current())
                                             && !s.ringing_sent
                                     })
                                     .unwrap_or(false);
@@ -3160,7 +3174,7 @@ impl CallBridge {
                                     let (cid, caller, grp, gid, host) = {
                                         let g = active_clone.lock().await;
                                         match g.as_ref().filter(|s| {
-                                            s.matches_pending_answer(identity, &gui_tx_clone)
+                                            s.matches_pending_answer(identity, gui_tx_clone.is_current())
                                         }) {
                                             Some(s) => (
                                                 s.call_id,
@@ -3191,7 +3205,7 @@ impl CallBridge {
                                             dispatch_send_signal(&s_snap, 12439, &req_12439).await;
                                     }
                                     if !active_clone.lock().await.as_ref().is_some_and(|s| {
-                                        s.matches_pending_answer(identity, &gui_tx_clone)
+                                        s.matches_pending_answer(identity, gui_tx_clone.is_current())
                                     }) {
                                         return;
                                     }
@@ -3206,7 +3220,7 @@ impl CallBridge {
                                     let (relay_src, from_u, part_u, is_vid, sess_raw, grp_u32) = {
                                         let g = active_clone.lock().await;
                                         match g.as_ref().filter(|s| {
-                                            s.matches_pending_answer(identity, &gui_tx_clone)
+                                            s.matches_pending_answer(identity, gui_tx_clone.is_current())
                                         }) {
                                             Some(s) => (
                                                 s.invite_payload.clone(),
@@ -3266,7 +3280,7 @@ impl CallBridge {
                                     );
                                     let mut g = active_clone.lock().await;
                                     if let Some(st) = g.as_mut().filter(|s| {
-                                        s.matches_pending_answer(identity, &gui_tx_clone)
+                                        s.matches_pending_answer(identity, gui_tx_clone.is_current())
                                     }) {
                                         st.sess_id = sess_id;
                                         if !rtp_ip.is_empty() {
@@ -3299,7 +3313,7 @@ impl CallBridge {
                             );
                             if let Some(st) = guard
                                 .as_mut()
-                                .filter(|s| s.matches_pending_answer(identity, &gui_tx_clone))
+                                .filter(|s| s.matches_pending_answer(identity, gui_tx_clone.is_current()))
                             {
                                 let call_id = st.call_id;
                                 let caller_id = st.partner_id.clone();
@@ -3712,7 +3726,7 @@ impl CallBridge {
                     CallEngineCmd::EndCall { context } => {
                         dial_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         let (s_snap, gui_tx) = match context {
-                            Some(context) => *context,
+                            Some(context) => (context.session, context.events),
                             None => (session.lock().await.clone(), gui_tx),
                         };
                         let taken = active_call.lock().await.take();
@@ -3973,8 +3987,7 @@ impl CallBridge {
                                         }
                                         let _ = cmd_tx_inner.send(CallEngineCmd::AccountCommand(
                                             Box::new((
-                                                s_snap,
-                                                gui_tx.clone(),
+                                                CallAccountContext::new(s_snap, gui_tx.clone()),
                                                 CallEngineCmd::ControlEvent(synth),
                                             )),
                                         ));
@@ -4873,17 +4886,17 @@ impl CallBridge {
     }
 
     /// Bind user call commands before they enter the engine's asynchronous queue.
-    pub(crate) fn for_account(&self, session: Session, events: crate::gui::GuiTx) -> Self {
+    pub(crate) fn for_account(&self, context: CallAccountContext) -> Self {
         Self {
             cmd_tx: self.cmd_tx.clone(),
-            account_context: Some(Arc::new((session, events.for_call()))),
+            account_context: Some(Arc::new(context)),
         }
     }
 
     /// Queue a command with the bound account snapshot when the bridge has one.
     fn send_command(&self, command: CallEngineCmd) {
         let command = if let Some(context) = &self.account_context {
-            CallEngineCmd::AccountCommand(Box::new((context.0.clone(), context.1.clone(), command)))
+            CallEngineCmd::AccountCommand(Box::new(((**context).clone(), command)))
         } else {
             command
         };
@@ -4939,9 +4952,9 @@ impl CallBridge {
     }
 
     /// Bind account-transition hangup to the departing session and event generation.
-    pub(crate) fn end_call_for_account(&self, session: Session, events: crate::gui::GuiTx) {
+    pub(crate) fn end_call_for_account(&self, context: CallAccountContext) {
         let _ = self.cmd_tx.send(CallEngineCmd::EndCall {
-            context: Some(Box::new((session, events))),
+            context: Some(Box::new(context)),
         });
     }
 }
