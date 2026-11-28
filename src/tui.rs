@@ -944,6 +944,8 @@ impl<'a> TuiApp<'a> {
                     });
                 }
             }
+            #[cfg(test)]
+            let _ = threads;
         }
     }
 
