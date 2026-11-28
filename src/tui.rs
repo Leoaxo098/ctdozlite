@@ -929,8 +929,6 @@ impl<'a> TuiApp<'a> {
                 let _ = crate::store::persist_threads(&mut st, threads);
                 self.store = Some(st);
             }
-            #[cfg(test)]
-            let _ = threads;
         }
     }
 
