@@ -278,7 +278,7 @@ impl MessageStore {
             "ATTACH DATABASE ?1 AS legacy_history",
             [legacy_path.to_string_lossy().as_ref()],
         )?;
-        let tx = store.conn.transaction()?;
+        let tx = store.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let imported: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM account_store_metadata WHERE key = 'legacy_imported')",
             [],
@@ -361,19 +361,46 @@ impl MessageStore {
 
      /// Open SQLite database at `path` and initialize table schemas and indices if absent.
      pub fn open(path: &str) -> Result<Self> {
-        let conn = if path == ":memory:" {
+        let mut conn = if path == ":memory:" {
             Connection::open_in_memory()?
         } else {
             Connection::open(path)?
         };
-        Self::configure_connection(&conn);
-
-        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match conn.pragma_update(None, "journal_mode", "WAL") {
+                Ok(()) => break,
+                // Concurrent first opens can race while switching a new file to WAL;
+                // SQLite does not always invoke the busy handler for that transition.
+                Err(rusqlite::Error::SqliteFailure(error, _))
+                    if error.code == rusqlite::ErrorCode::DatabaseBusy
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version > CURRENT_SCHEMA_VERSION {
             anyhow::bail!("Dữ liệu được tạo bởi phiên bản mới hơn; vui lòng nâng cấp ứng dụng");
         }
-        conn.execute_batch(
+        if version == CURRENT_SCHEMA_VERSION {
+            return Ok(Self { conn });
+        }
+        // Serialize migrations and recheck the schema after obtaining the writer lock.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version > CURRENT_SCHEMA_VERSION {
+            anyhow::bail!("Dữ liệu được tạo bởi phiên bản mới hơn; vui lòng nâng cấp ứng dụng");
+        }
+        if version == CURRENT_SCHEMA_VERSION {
+            tx.commit()?;
+            return Ok(Self { conn });
+        }
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS messages (
                 msg_id TEXT PRIMARY KEY,
                 thread_id TEXT NOT NULL,
@@ -403,33 +430,27 @@ impl MessageStore {
             );",
         )?;
         // Migration: vanish columns / side table on DBs created before vanish slice.
-        Self::ensure_vanish_schema(&conn)?;
+        Self::ensure_vanish_schema(&tx)?;
         // Group workspace tables (notes + keyword watch): safe re-run on old DBs.
-        Self::ensure_group_workspace_schema(&conn)?;
+        Self::ensure_group_workspace_schema(&tx)?;
         // Saved items (WaveA2) → draft/reminder (WaveA1) → edit history (WaveA3).
-        Self::ensure_saved_schema(&conn)?;
+        Self::ensure_saved_schema(&tx)?;
         // Nháp theo hội thoại + nhắc tin (WaveA1): bảng drafts, message_reminders.
-        Self::ensure_draft_reminder_schema(&conn)?;
+        Self::ensure_draft_reminder_schema(&tx)?;
         // Lịch sử bản cũ của tin đã sửa (WaveA3): bảng message_edits.
-        Self::ensure_edit_history_schema(&conn)?;
+        Self::ensure_edit_history_schema(&tx)?;
         // Per-thread mini script workspace: bảng thread_scripts + thread_data + logs.
-        Self::ensure_script_schema(&conn)?;
+        Self::ensure_script_schema(&tx)?;
         if version < 1 {
-            conn.execute_batch(
-                "BEGIN;
-                 DELETE FROM messages WHERE text = 'sendBubbleMessage';
-                 PRAGMA user_version = 1;
-                 COMMIT;",
+            tx.execute_batch(
+                "DELETE FROM messages WHERE text = 'sendBubbleMessage';",
             )?;
         }
-        if version < CURRENT_SCHEMA_VERSION {
-            // Either prior schema could already be at version 2. Both steps are idempotent.
-            let tx = conn.unchecked_transaction()?;
-            Self::heal_sync_v2_misdecoded_rows(&tx)?;
-            tx.execute_batch("CREATE TABLE IF NOT EXISTS account_store_metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);")?;
-            tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
-            tx.commit()?;
-        }
+        // Either prior schema could already be at version 2. Both steps are idempotent.
+        Self::heal_sync_v2_misdecoded_rows(&tx)?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS account_store_metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);")?;
+        tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
+        tx.commit()?;
 
         Ok(Self { conn })
     }
@@ -2881,6 +2902,21 @@ pub fn import_history_from_path(src: &std::path::Path, dst_db_path: &str) -> Res
         );
     }
 
+    // Classify every selected source before committing any plaintext export.
+    for file_path in &files_to_import {
+        let bytes = std::fs::read(file_path)?;
+        if !bytes.starts_with(b"SQLite format 3")
+            && std::str::from_utf8(&bytes).is_err()
+            && bytes.len() >= 4096
+        {
+            anyhow::bail!("Chưa hỗ trợ nhập cơ sở dữ liệu Zalo PC được mã hóa khi chưa xác minh được khóa của tài khoản");
+        }
+    }
+    // Reject unsupported encrypted directory layouts before plaintext writes, too.
+    if src.is_dir() {
+        scan_and_import_zalo_data_dir(src, &mut dst, &mut report)?;
+    }
+
     for file_path in files_to_import {
         if let Ok(canon_src) = std::fs::canonicalize(&file_path) {
             if let Ok(canon_dst) = std::fs::canonicalize(dst_db_path) {
@@ -2980,10 +3016,6 @@ pub fn import_history_from_path(src: &std::path::Path, dst_db_path: &str) -> Res
         } else if bytes.len() >= 4096 {
             anyhow::bail!("Chưa hỗ trợ nhập cơ sở dữ liệu Zalo PC được mã hóa khi chưa xác minh được khóa của tài khoản");
         }
-    }
-
-    if src.is_dir() {
-        scan_and_import_zalo_data_dir(src, &mut dst, &mut report)?;
     }
 
     Ok(report)

@@ -580,7 +580,6 @@ mod tests {
         assert!(live_msg.reaction_summaries.is_empty());
         assert!(live_msg.reactions.is_empty());
     }
-}
 
     #[test]
     fn counts_survive_alternating_message_and_inbox_updates() {
@@ -628,3 +627,4 @@ mod tests {
         assert!(!inbox.ingest(&events, std::slice::from_mut(&mut restored)));
         assert_eq!(total_count(&restored.reaction_summaries), 2);
     }
+}

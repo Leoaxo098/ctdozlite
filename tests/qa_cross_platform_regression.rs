@@ -483,6 +483,7 @@ fn qa_multi_account_snapshot_list_switch_and_delete_lifecycle() {
         std::fs::write("threads_cache.json", r#"[{"id":"thread_acc1"}]"#).unwrap();
         let legacy = zalo_rust::store::MessageStore::open("zalo_history.db").unwrap();
         legacy.conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; INSERT INTO messages(msg_id, thread_id, ts, is_outgoing) VALUES ('legacy-a', 'thread-1', 1, 0);").unwrap();
+        legacy.conn.execute("INSERT INTO account_store_metadata(key, value) VALUES ('legacy_owner', '111000111')", []).unwrap();
 
         save_current_account_snapshot("111000111").unwrap();
         assert_eq!(std::fs::read_to_string("accounts/111000111_threads.json").unwrap(), r#"[{"id":"thread_acc1"}]"#);

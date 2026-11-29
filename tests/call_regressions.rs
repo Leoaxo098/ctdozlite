@@ -6,6 +6,20 @@ use zalo_rust::call::*;
 use zalo_rust::gui::GuiEvent;
 use zalo_rust::session::Session;
 
+fn current_account_event(event: GuiEvent) -> Option<GuiEvent> {
+    match event {
+        GuiEvent::AccountScoped {
+            epoch,
+            generation,
+            event,
+        } if epoch.load(std::sync::atomic::Ordering::SeqCst) == generation => {
+            current_account_event(*event)
+        }
+        GuiEvent::AccountScoped { .. } => None,
+        event => Some(event),
+    }
+}
+
 #[test]
 fn outbound_call_lock_allows_only_test_accounts() {
     // Outbound calls are unlocked for all non-empty 1-1 and group targets
@@ -621,7 +635,7 @@ async fn callee_dismisses_ringing_when_answered_on_another_device() {
     // Drain events to confirm IncomingCall
     let mut got_incoming = false;
     while let Ok(ev) = rx.try_recv() {
-        let Some(ev) = ev.for_current_account() else {
+        let Some(ev) = current_account_event(ev) else {
             continue;
         };
         if let GuiEvent::IncomingCall { call_id, .. } = ev {
@@ -648,7 +662,7 @@ async fn callee_dismisses_ringing_when_answered_on_another_device() {
     let mut got_connected = false;
     let mut status_msg = String::new();
     while let Ok(ev) = rx.try_recv() {
-        let Some(ev) = ev.for_current_account() else {
+        let Some(ev) = current_account_event(ev) else {
             continue;
         };
         match ev {
@@ -708,7 +722,7 @@ async fn callee_ignores_benign_status_5_while_ringing() {
     // Drain IncomingCall event
     let mut got_incoming = false;
     while let Ok(ev) = rx.try_recv() {
-        let Some(ev) = ev.for_current_account() else {
+        let Some(ev) = current_account_event(ev) else {
             continue;
         };
         if let GuiEvent::IncomingCall { call_id, .. } = ev {
@@ -734,7 +748,7 @@ async fn callee_ignores_benign_status_5_while_ringing() {
     let mut got_free = false;
     let mut got_connected = false;
     while let Ok(ev) = rx.try_recv() {
-        let Some(ev) = ev.for_current_account() else {
+        let Some(ev) = current_account_event(ev) else {
             continue;
         };
         if let GuiEvent::CallStateChanged(state) = ev {

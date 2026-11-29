@@ -918,18 +918,6 @@ fn annexb_au(nals: &[&[u8]]) -> Vec<u8> {
     v
 }
 
-#[cfg(test)]
-/// Recognize packets that begin with an Annex B start code.
-fn is_annexb(p: &[u8]) -> bool {
-    p.starts_with(&[0, 0, 0, 1]) || p.starts_with(&[0, 0, 1])
-}
-
-#[cfg(test)]
-/// Recognize relay payloads that use Zalo fragmentation.
-fn is_zalo_frag(p: &[u8]) -> bool {
-    p.len() >= 2 && (p[0] & 0x1F) == 28 && (p[1] & 0x1F) == 0
-}
-
 /// True if the Annex-B access unit contains a NAL unit whose type is in `types`.
 fn au_has_nal_type(au: &[u8], types: &[u8]) -> bool {
     let mut i = 0usize;
@@ -1173,36 +1161,6 @@ fn build_zrtp_incall_negotiate_packet(call_id: u32, relay_token: u32, nego_seq: 
     pkt.extend_from_slice(&body);
     pkt
 }
-
-#[cfg(test)]
-/// Find the next Annex B access-unit delimiter in codec fixture bytes.
-fn find_aud_delimiter(buf: &[u8], start_from: usize) -> Option<usize> {
-    if buf.len() < start_from + 6 {
-        return None;
-    }
-    for i in start_from..=buf.len() - 6 {
-        if buf[i] == 0
-            && buf[i + 1] == 0
-            && buf[i + 2] == 0
-            && buf[i + 3] == 1
-            && (buf[i + 4] & 0x1F) == 9
-        {
-            return Some(i);
-        }
-    }
-    None
-}
-
-#[cfg(test)]
-/// Skip an optional leading access-unit delimiter in a codec fixture.
-fn strip_leading_aud(au: &[u8]) -> Vec<u8> {
-    if au.len() >= 6 && au[0..4] == [0, 0, 0, 1] && (au[4] & 0x1F) == 9 {
-        normalize_annexb_au_4byte(&au[6..])
-    } else {
-        normalize_annexb_au_4byte(au)
-    }
-}
-
 
 static GROUP_SRTP_KEY: Mutex<Option<(String, bool)>> = Mutex::new(None);
 

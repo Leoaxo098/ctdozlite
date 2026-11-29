@@ -98,6 +98,13 @@ mod tests {
             .conn
             .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
             .unwrap();
+        legacy
+            .conn
+            .execute(
+                "INSERT INTO account_store_metadata(key, value) VALUES ('legacy_owner', 'user-a')",
+                [],
+            )
+            .unwrap();
         let message = |id: &str| StoredMessage {
             msg_id: id.into(),
             thread_id: "thread-1".into(),

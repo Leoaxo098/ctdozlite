@@ -1372,6 +1372,7 @@ pub struct SyncV2Meta {
 /// # Errors
 /// Returns an error if sync keys are missing, the host or download fails, or metadata cannot be decoded.
 pub async fn import_sync_v2_meta(s: &Session, url: &str) -> Result<SyncV2Meta> {
+    let keys = current_v2_keys_raw()?;
     let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
     let sek = s.zpw_sek.clone().unwrap_or_default();
     let cookie_hdr = format!("zpw_sek={sek}; zpw_uin={uin}");
@@ -1391,7 +1392,6 @@ pub async fn import_sync_v2_meta(s: &Session, url: &str) -> Result<SyncV2Meta> {
     let bytes = resp.bytes().await?;
     // wasmtime host (không cần Node.js). Keys phải tồn tại trong bộ nhớ tiến
     // trình (generate_sync_v2_keys đã chạy trước khi request sync).
-    let keys = current_v2_keys_raw()?;
     let host = crate::zproto_host::ZprotoHost::load()?;
     let mut session_record: Option<Vec<u8>> = None;
     let mut last: Option<crate::zproto_host::DecryptedMeta> = None;
@@ -2790,6 +2790,7 @@ pub(crate) async fn import_sync_v2_messages_inner(
     sync_id: Option<&str>,
     is_last: bool,
 ) -> Result<usize> {
+    let session_record = current_v2_session()?;
     let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
     let sek = s.zpw_sek.clone().unwrap_or_default();
     let cookie_hdr = format!("zpw_sek={sek}; zpw_uin={uin}");
@@ -2810,7 +2811,6 @@ pub(crate) async fn import_sync_v2_messages_inner(
     // wasmtime host (không cần Node.js). Multi-chunk: decrypt + unpack từng
     // chunk, nối protobuf bytes lại (đúng luồng HistoryCodec mẫu).
     let host = crate::zproto_host::ZprotoHost::load()?;
-    let session_record = current_v2_session()?;
     let frames = crate::zproto_host::split_frames(&bytes)?;
     if frames.is_empty() {
         anyhow::bail!("gói sync rỗng (không có frame nào)");

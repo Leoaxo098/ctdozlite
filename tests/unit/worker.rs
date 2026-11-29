@@ -7,6 +7,18 @@ mod account_task_tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    struct RestoreWorkingDirectory {
+        original: std::path::PathBuf,
+        temp: std::path::PathBuf,
+    }
+
+    impl Drop for RestoreWorkingDirectory {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.original);
+            let _ = std::fs::remove_dir_all(&self.temp);
+        }
+    }
+
     #[tokio::test]
     async fn replacement_login_invalidates_expired_account_completions() {
         let session = Session::new(false, false, false).unwrap();
@@ -18,13 +30,13 @@ mod account_task_tests {
             root.clone(),
             egui::Context::default(),
         )
-        .for_account(session, departing.clone());
+        .for_account(crate::call::CallAccountContext::new(session, departing.clone()));
         let current = authentication_events(&WorkerCmd::RequestQr, departing.clone(), &bridge);
         assert!(!departing.is_current());
         assert!(current.is_current());
         assert!(matches!(
             rx.try_recv().unwrap().for_current_account(),
-            Some(GuiEvent::LoggedOut)
+            Some(GuiEvent::AuthenticationRestarted)
         ));
     }
 
@@ -393,6 +405,59 @@ mod account_task_tests {
             Some(GuiEvent::AddAccountFailed(_))
         ));
         assert!(completions.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn add_account_persists_pending_group_notes_before_removing_session() {
+        const CHILD_ENV: &str = "CTDOZLITE_ADD_ACCOUNT_DRAFT_TEST_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("add_account_persists_pending_group_notes_before_removing_session")
+                .arg("--nocapture")
+                .env(CHILD_ENV, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "isolated add-account test process failed");
+            return;
+        }
+
+        let original = std::env::current_dir().unwrap();
+        let temp = std::env::temp_dir().join(format!(
+            "ctdozlite-add-account-draft-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&temp).unwrap();
+        let _cwd = RestoreWorkingDirectory {
+            original,
+            temp: temp.clone(),
+        };
+        std::env::set_current_dir(&temp).unwrap();
+
+        let mut session = Session::new(false, false, false).unwrap();
+        session.login = Some(crate::session::LoginInfo {
+            uin: "account-a".into(),
+            ..Default::default()
+        });
+        session.save_to_file("session.json").unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let events = GuiTx::new(tx, egui::Context::default());
+
+        assert!(
+            prepare_add_account(
+                "account-a",
+                vec![("group-a".into(), "pending group note".into())],
+                &events,
+            )
+            .await
+        );
+        assert!(!std::path::Path::new("session.json").exists());
+        assert!(std::path::Path::new("accounts/account-a.json").is_file());
+        let store = crate::store::MessageStore::open_account("account-a").unwrap();
+        assert_eq!(store.get_group_note("group-a"), "pending group note");
     }
 
     #[tokio::test]

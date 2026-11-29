@@ -12,6 +12,7 @@ mod tests {
             partner_id: "peer-1".into(),
             partner_name: "Test".into(),
             is_video: true,
+            cam_enabled: false,
             is_group: false,
             is_caller: true,
             is_connected: false,
@@ -49,12 +50,12 @@ mod tests {
         let mut incoming = pending_test_call();
         incoming.is_caller = false;
         let identity = (incoming.call_id, incoming.started_at);
-        assert!(incoming.matches_pending_answer(identity, &events));
+        assert!(incoming.matches_pending_answer(identity, events.is_current()));
         incoming.started_at += std::time::Duration::from_secs(1);
-        assert!(!incoming.matches_pending_answer(identity, &events));
+        assert!(!incoming.matches_pending_answer(identity, events.is_current()));
         incoming.started_at = identity.1;
         root.advance_account();
-        assert!(!incoming.matches_pending_answer(identity, &events));
+        assert!(!incoming.matches_pending_answer(identity, events.is_current()));
     }
 
     #[tokio::test]
@@ -68,7 +69,7 @@ mod tests {
         root.advance_account();
         let active = Mutex::new(None);
         let epoch = std::sync::atomic::AtomicU64::new(0);
-        let rejected = try_install_dialed_call(&active, &departing, &epoch, 0, state).await;
+        let rejected = try_install_dialed_call(&active, || departing.is_current(), &epoch, 0, state).await;
         assert!(active.lock().await.is_none());
         assert!(rejected.is_some());
         drop(rejected);
@@ -85,7 +86,7 @@ mod tests {
         let active = Mutex::new(Some(existing));
         let epoch = std::sync::atomic::AtomicU64::new(0);
         let rejected =
-            try_install_dialed_call(&active, &events, &epoch, 0, pending_test_call()).await;
+            try_install_dialed_call(&active, || events.is_current(), &epoch, 0, pending_test_call()).await;
         assert_eq!(active.lock().await.as_ref().unwrap().call_id, 9);
         assert!(rejected.is_some());
     }
@@ -97,7 +98,7 @@ mod tests {
         let epoch = std::sync::atomic::AtomicU64::new(2);
         let active = Mutex::new(None);
         assert!(
-            try_install_dialed_call(&active, &events, &epoch, 1, pending_test_call())
+            try_install_dialed_call(&active, || events.is_current(), &epoch, 1, pending_test_call())
                 .await
                 .is_some()
         );
@@ -158,16 +159,17 @@ mod tests {
         let mut original = Session::new(false, false, false).unwrap();
         original.zpw_sek = Some("fake-account-a".into());
         bridge
-            .for_account(original.clone(), events)
+            .for_account(CallAccountContext::new(original.clone(), events))
             .make_call("thread-a", "Test", None, true, false);
         original.zpw_sek = Some("fake-account-b".into());
         let CallEngineCmd::AccountCommand(context) = receiver.try_recv().unwrap() else {
             panic!("user call actions must retain their account context");
         };
-        assert_eq!(context.0.zpw_sek.as_deref(), Some("fake-account-a"));
+        let (context, command) = *context;
+        assert_eq!(context.session.zpw_sek.as_deref(), Some("fake-account-a"));
         assert_eq!(original.zpw_sek.as_deref(), Some("fake-account-b"));
         assert!(
-            matches!(context.2, CallEngineCmd::MakeCall { partner_id, .. } if partner_id == "thread-a")
+            matches!(command, CallEngineCmd::MakeCall { partner_id, .. } if partner_id == "thread-a")
         );
     }
 
@@ -182,7 +184,7 @@ mod tests {
         let root = crate::gui::GuiTx::new(event_tx, eframe::egui::Context::default());
         let mut session = Session::new(false, false, false).unwrap();
         session.zpw_sek = Some("fake-departing-session".into());
-        bridge.end_call_for_account(session.clone(), root.scoped());
+        bridge.end_call_for_account(CallAccountContext::new(session.clone(), root.scoped()));
         session.logout();
         root.advance_account();
         let CallEngineCmd::EndCall {
@@ -191,9 +193,10 @@ mod tests {
         else {
             panic!("hangup must retain its originating account");
         };
-        assert_eq!(context.0.zpw_sek.as_deref(), Some("fake-departing-session"));
+        let context = *context;
+        assert_eq!(context.session.zpw_sek.as_deref(), Some("fake-departing-session"));
         assert!(session.zpw_sek.is_none());
-        assert!(!context.1.is_current());
+        assert!(!context.events.is_current());
     }
 
 }

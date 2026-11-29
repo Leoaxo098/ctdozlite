@@ -610,10 +610,6 @@ mod tests {
         assert!(!super::same_history_owner("", ""));
     }
 
-    fn video_frame(color: eframe::egui::Color32) -> eframe::egui::ColorImage {
-        eframe::egui::ColorImage::new([1, 1], color)
-    }
-
     #[test]
     fn wiping_history_rejects_old_work_without_interrupting_call_frames() {
         let (tx, rx) = std::sync::mpsc::channel();

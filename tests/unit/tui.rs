@@ -144,6 +144,7 @@ mod tests {
             bg_tx: tx,
             background_tasks: std::cell::RefCell::new(Vec::new()),
             local_reset_pending: false,
+            reset_generation: 0,
         };
         let backend = ratatui::backend::TestBackend::new(100, 30);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -228,6 +229,7 @@ mod tests {
             bg_tx: tx,
             background_tasks: std::cell::RefCell::new(Vec::new()),
             local_reset_pending: false,
+            reset_generation: 0,
         };
         app.recompute_find_hits();
         assert_eq!(app.find_hits, vec![0, 1]);
@@ -322,6 +324,7 @@ mod tests {
             bg_tx: tx,
             background_tasks: std::cell::RefCell::new(Vec::new()),
             local_reset_pending: false,
+            reset_generation: 0,
         };
         app.sort_threads();
         let ids: Vec<&str> = app.threads.iter().map(|t| t.id.as_str()).collect();
@@ -404,6 +407,7 @@ mod tests {
             bg_tx: tx,
             background_tasks: std::cell::RefCell::new(Vec::new()),
             local_reset_pending: false,
+            reset_generation: 0,
         };
         app.sort_threads();
         let ids: Vec<&str> = app.threads.iter().map(|t| t.id.as_str()).collect();
@@ -476,6 +480,7 @@ mod tests {
             bg_tx: tx,
             background_tasks: std::cell::RefCell::new(Vec::new()),
             local_reset_pending: false,
+            reset_generation: 0,
         };
         let cands = app.slash_candidates();
         let names: Vec<&str> = cands.iter().map(|(c, _)| c.as_str()).collect();
@@ -578,6 +583,7 @@ mod tests {
             bg_tx: tx,
             background_tasks: std::cell::RefCell::new(Vec::new()),
             local_reset_pending: false,
+            reset_generation: 0,
         };
         assert!(app.select_thread_by_id("t2"));
         assert_eq!(app.selected_thread, 1);
@@ -654,6 +660,7 @@ mod tests {
             bg_tx: tx,
             background_tasks: std::cell::RefCell::new(Vec::new()),
             local_reset_pending: false,
+            reset_generation: 0,
         };
         // plain text: not a command
         assert!(!app.handle_slash("hello world"));
@@ -681,7 +688,7 @@ mod tests {
         assert!(app.should_quit);
         assert!(app.local_reset_pending);
         app.bg_tx
-            .send(BgEvent::LocalResetDone(Ok("Test".into())))
+            .send(BgEvent::LocalResetDone { logout: false, result: Ok(super::LocalResetOutcome::Complete) })
             .unwrap();
         app.check_background_events();
         assert!(app.should_quit);
@@ -746,6 +753,7 @@ mod tests {
             bg_tx: tx,
             background_tasks: std::cell::RefCell::new(Vec::new()),
             local_reset_pending: false,
+            reset_generation: 0,
         };
         let backend = ratatui::backend::TestBackend::new(100, 30);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -835,6 +843,7 @@ mod tests {
             bg_tx: tx,
             background_tasks: std::cell::RefCell::new(Vec::new()),
             local_reset_pending: false,
+            reset_generation: 0,
         };
         app.handle_key(KeyCode::Char('j'), KeyModifiers::NONE);
         app.handle_key(KeyCode::Char('k'), KeyModifiers::NONE);

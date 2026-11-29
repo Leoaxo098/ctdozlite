@@ -89,6 +89,9 @@ fn switch_claims_legacy_for_current_account_without_overwriting_canonical_histor
         let store =
             zalo_rust::store::MessageStore::open(root.join(path).to_str().unwrap()).unwrap();
         store.conn.execute("INSERT INTO messages(msg_id, thread_id, ts, is_outgoing) VALUES (?1, 'thread-1', 1, 0)", [msg_id]).unwrap();
+        if path == "zalo_history.db" {
+            store.conn.execute("INSERT INTO account_store_metadata(key,value) VALUES ('legacy_owner','user-a')", []).unwrap();
+        }
     }
     switch_to_account_in(&root, "user-a", "user-b").unwrap();
     let active: zalo_rust::session::SavedSession =

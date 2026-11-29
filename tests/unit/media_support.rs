@@ -17,11 +17,13 @@ const ZALO_FRAG_BUF_MAX: usize = 1 << 20;
 const H264_PSLICE: &[u8] = &[0x41, 0x9A, 0x21, 0x70, 0x09, 0x6C];
 
 #[cfg(test)]
+/// Recognize packets that begin with an Annex B start code.
 fn is_annexb(p: &[u8]) -> bool {
     p.starts_with(&[0, 0, 0, 1]) || p.starts_with(&[0, 0, 1])
 }
 
 #[cfg(test)]
+/// Recognize relay payloads that use Zalo fragmentation.
 fn is_zalo_frag(p: &[u8]) -> bool {
     p.len() >= 2 && (p[0] & 0x1F) == 28 && (p[1] & 0x1F) == 0
 }
@@ -110,6 +112,7 @@ fn packetize_h264_nal(nal: &[u8], max_payload: usize) -> Vec<Vec<u8>> {
 }
 
 #[cfg(test)]
+/// Find the next Annex B access-unit delimiter in codec fixture bytes.
 fn find_aud_delimiter(buf: &[u8], start_from: usize) -> Option<usize> {
     if buf.len() < start_from + 6 {
         return None;
@@ -128,6 +131,7 @@ fn find_aud_delimiter(buf: &[u8], start_from: usize) -> Option<usize> {
 }
 
 #[cfg(test)]
+/// Skip an optional leading access-unit delimiter in a codec fixture.
 fn strip_leading_aud(au: &[u8]) -> Vec<u8> {
     if au.len() >= 6 && au[0..4] == [0, 0, 0, 1] && (au[4] & 0x1F) == 9 {
         normalize_annexb_au_4byte(&au[6..])

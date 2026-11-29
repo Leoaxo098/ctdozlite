@@ -7938,7 +7938,6 @@ impl ZaloGuiApp {
             self.show_toast("Không thể lưu phiên tài khoản.");
             return;
         };
-        self.flush_group_note_pending();
         // Remember the current account so "Thoát thêm tài khoản" can return to it. No
         // Logout is sent (#103): `RequestQr` signs the worker session out in memory only,
         // and the saved snapshot keeps the account listening in the background.

@@ -12,13 +12,19 @@ mod camera {
         pub fn poll_frame(&mut self, _: Duration) -> anyhow::Result<Option<RawFrame>> { Ok(None) }
         pub fn stop(&mut self) -> anyhow::Result<()> { Ok(()) }
     }
-    pub fn resolve_device(_: &[CameraDevice], _: &str) -> anyhow::Result<String> {
-        anyhow::bail!("no camera in tests")
+    pub fn resolve_device(devices: &[CameraDevice], requested: &str) -> anyhow::Result<String> {
+        devices
+            .iter()
+            .find(|device| device.id == requested || device.label == requested)
+            .map(|device| device.id.clone())
+            .ok_or_else(|| anyhow::anyhow!("no matching camera in tests"))
     }
 }
 mod media {
     pub fn selected_camera_device() -> String { String::new() }
     pub fn cached_camera_devices() -> Vec<crate::camera::CameraDevice> { Vec::new() }
+    pub fn camera_discovery_complete() -> bool { true }
+    pub fn list_media_devices(_: bool) -> (Vec<String>, Vec<String>) { (Vec::new(), Vec::new()) }
 }
 mod voip_log { pub fn line(_: &str, _: impl AsRef<str>) {} }
 mod gui {

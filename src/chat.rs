@@ -1599,20 +1599,6 @@ pub fn merge_thread_into(
     target.messages.retain(|m| m.text != "sendBubbleMessage");
     target.messages.sort_by_key(|m| m.ts);
 
-    let mut latest_incoming_ts = 0i64;
-    for m in target.messages.iter() {
-        if !m.is_outgoing && m.ts > latest_incoming_ts {
-            latest_incoming_ts = m.ts;
-        }
-    }
-    if latest_incoming_ts > 0 {
-        for m in target.messages.iter_mut() {
-            if m.is_outgoing && m.ts > 0 && m.ts <= latest_incoming_ts {
-                m.delivery = crate::message_model::DeliveryState::Read;
-            }
-        }
-    }
-
     repair_thread_quote_replies(&mut target.messages);
     if let Some(newest) = target.messages.last() {
         if !newest.text.is_empty() {
