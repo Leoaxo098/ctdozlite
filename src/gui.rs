@@ -2552,7 +2552,6 @@ impl ZaloGuiApp {
             .max_by_key(|(_, t)| t.messages.last().map(|m| m.ts).unwrap_or(0))
             .map(|(idx, _)| idx)
             .unwrap_or(0);
-        let startup_sched_db = crate::store::db_path_for_account(&user_uin);
         let cfg_res = crate::app_lock::AppLockConfig::load_default();
         let has_creds = crate::account_manager::has_any_saved_credentials();
         let (start_locked, corrupted) =

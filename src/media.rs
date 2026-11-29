@@ -1797,7 +1797,7 @@ fn run_media_loop(
                 camera_on,
                 camera_transition,
                 vid_frame_no,
-                vid_gop_pos,
+                0,
                 want_keyframe.swap(false, Ordering::Relaxed),
             );
 

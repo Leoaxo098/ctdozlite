@@ -3,7 +3,7 @@
 //! Persists every message seen via polling or group history so chat history accumulates locally.
 
 use anyhow::Result;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::chat::{ChatMessage, Thread};

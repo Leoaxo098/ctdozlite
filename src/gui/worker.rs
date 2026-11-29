@@ -2655,7 +2655,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                         }
                         WorkerCmd::Logout | WorkerCmd::BeginAddAccount { .. } => {
                             let adding_account = matches!(cmd, WorkerCmd::BeginAddAccount { .. });
-                            let cur_uin = departing_account_uin(&session.lock().await, &command_origin);
+                            let cur_uin = departing_account_uin(&*session.lock().await, &command_origin);
                             // A cancelled session refresh must finish before we remove its active session file.
                             account_tasks.abort_all();
                             while account_tasks.join_next().await.is_some() {}
@@ -6006,11 +6006,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 trigger_sync_on_login,
                             ));
                         }
-                        WorkerCmd::AutoSyncPhoneMessages { ref scope, .. } if !scope.is_current() => {
-                            continue;
-                        }
-                        WorkerCmd::AutoSyncPhoneMessages { mut threads, .. }
-                        | WorkerCmd::SyncPhoneMessages { mut threads, .. } => {
+                        WorkerCmd::SyncPhoneMessages { mut threads, .. } => {
                             use std::sync::atomic::Ordering;
                             if crate::history_sync::PHONE_SYNC_RUNNING.swap(true, Ordering::SeqCst)
                             {
