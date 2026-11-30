@@ -1139,7 +1139,6 @@ impl<'a> TuiApp<'a> {
         }
         let after = text[1..].trim_start().to_string();
         let mut out: Vec<(String, String)> = Vec::new();
-        // a. builtin commands by prefix
         for (name, hint, desc) in Self::SLASH_COMMANDS {
             if name.starts_with(&after.to_lowercase()) {
                 let show = if hint.is_empty() {
@@ -1150,7 +1149,6 @@ impl<'a> TuiApp<'a> {
                 out.push((show, desc.to_string()));
             }
         }
-        // b. provider names after `/provider `
         if let Some(rest) = after.strip_prefix("provider").map(|s| s.trim_start()) {
             let mut provs: Vec<String> = Vec::new();
             for (d, _, _) in self.cached_models() {
@@ -1170,7 +1168,6 @@ impl<'a> TuiApp<'a> {
             }
             return out;
         }
-        // b. model names after `/model ` (fuzzy contains on display/id)
         if let Some(rest) = after.strip_prefix("model").map(|s| s.trim_start()) {
             for (disp, _url, _id) in self.cached_models() {
                 if rest.is_empty() || disp.to_lowercase().contains(&rest.to_lowercase()) {
@@ -1182,7 +1179,6 @@ impl<'a> TuiApp<'a> {
             }
             return out;
         }
-        // c. script names after `/script ` (fuzzy contains)
         if let Some(rest) = after.strip_prefix("script").map(|s| s.trim_start()) {
             if let Some(t) = self.threads.get(self.selected_thread) {
                 if let Ok(db) =
@@ -1297,7 +1293,6 @@ impl<'a> TuiApp<'a> {
                 let models = self.cached_models();
                 let q = arg.trim();
                 if q.is_empty() {
-                    // list with index numbers
                     let mut lines = vec![format!(
                         "Model đang dùng: {} — gõ `/model <số|tên>` để đổi",
                         self.model_label().to_string()
@@ -1416,7 +1411,6 @@ impl<'a> TuiApp<'a> {
             "note" => {
                 let arg_n = arg.clone();
                 if arg_n.is_empty() {
-                    // view
                     let db = crate::store::db_path_for_account(
                         self.session
                             .login
@@ -1546,7 +1540,6 @@ impl<'a> TuiApp<'a> {
                 let arg_s = arg.clone();
                 let list_only = arg_s.is_empty();
                 if list_only {
-                    // list scripts
                     let db = crate::store::db_path_for_account(
                         self.session
                             .login
@@ -2858,12 +2851,10 @@ fn render_splash(f: &mut Frame, area: Rect, app: &TuiApp) {
                 .map(|(ci, ch)| {
                     let pos = ci + li * 6 + sweep;
                     let band = pos % 36;
-                    // base gradient cycles through stops
                     let stop = (pos / 6) % nstops;
                     let mut style = Style::default()
                         .fg(theme::SWEEP[stop])
                         .add_modifier(Modifier::BOLD);
-                    // hot white band with cyan glow around it
                     if (10..16).contains(&band) {
                         style = Style::default()
                             .fg(Color::White)
