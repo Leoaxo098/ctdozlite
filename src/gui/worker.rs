@@ -435,7 +435,7 @@ fn queue_mobile_sync_controls(
     }
 }
 
-// Track the blocking closure itself: cancelling an async waiter cannot stop its disk write.
+/// Track the blocking closure itself: cancelling an async waiter cannot stop its disk write.
 fn spawn_history_write<T: Send + 'static>(
     writes: &mut tokio::task::JoinSet<()>,
     write: impl FnOnce() -> anyhow::Result<T> + Send + 'static,

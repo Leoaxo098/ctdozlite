@@ -113,14 +113,14 @@ mod tests {
         assert!(!should_force_video_keyframe(
             true,
             false,
-            15,
+            16,
             H264_PSLICES.len(),
             false
         ));
         assert!(should_force_video_keyframe(
             false,
             false,
-            15,
+            16,
             H264_PSLICES.len(),
             false
         ));

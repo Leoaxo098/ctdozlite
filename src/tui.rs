@@ -1,12 +1,12 @@
-// Responsive TUI interface powered by Ratatui & Crossterm.
-//
-// Design goals:
-// - Non-blocking: every network call runs in a `tokio::spawn` worker and reports
-//   back over an mpsc channel, so the 30 ms render loop never stalls.
-// - ASCII-safe chrome (single-width borders and tags) for Windows consoles while
-//   keeping original UTF-8 message content.
-// - GUI parity: search/filter/unread, scrollback, quote, reactions, delete,
-//   attachments, sticker store, group history and the dev log inspector.
+//! Responsive TUI interface powered by Ratatui & Crossterm.
+//!
+//! Design goals:
+//! - Non-blocking: every network call runs in a `tokio::spawn` worker and reports
+//!   back over an mpsc channel, so the 30 ms render loop never stalls.
+//! - ASCII-safe chrome (single-width borders and tags) for Windows consoles while
+//!   keeping original UTF-8 message content.
+//! - GUI parity: search/filter/unread, scrollback, quote, reactions, delete,
+//!   attachments, sticker store, group history and the dev log inspector.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
