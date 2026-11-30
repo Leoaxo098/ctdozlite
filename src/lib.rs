@@ -81,3 +81,6 @@ pub mod image_print;
 
 #[cfg(any(windows, test))]
 mod clipboard_dib;
+
+/// Shared camera and encoder for active video call legs.
+mod native_video_session;
