@@ -1890,25 +1890,6 @@ impl SrtpContext {
 
 pub(crate) type VideoFrameTx = crate::gui::GuiTx;
 
-fn emit_sticker_image_ready(
-    gui_tx: &VideoFrameTx,
-    egui_ctx: &eframe::egui::Context,
-    key: String,
-    image: eframe::egui::ColorImage,
-) {
-    let _ = gui_tx.send(crate::gui::GuiEvent::StickerImageReady { key, image });
-    egui_ctx.request_repaint();
-}
-
-fn emit_sticker_image_failed(gui_tx: &Option<VideoFrameTx>, key: String) {
-    if let Some(tx) = gui_tx {
-        let _ = tx.send(crate::gui::GuiEvent::StickerImageFailed {
-            key,
-            permanent: false,
-        });
-    }
-}
-
 /// Result counters of every UDP send. They used to be dropped silently (`let _ = try_send_to`) while the
 /// RTP sequence number still advanced. The peer's RTCP reported ~78% loss of our audio and video, in
 /// bursts that hit both streams at once; whether any of that is a failed local send is **unknown** until
