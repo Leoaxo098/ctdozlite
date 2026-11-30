@@ -15,6 +15,7 @@ egui-winit = { path = "vendor/egui-winit" }
 [dependencies]
 ctdozlite-native-video-codec = { path = "crates/native-video-codec" }
 ctdozlite-native-video-ingress = { path = "crates/native-video-ingress" }
+ctdozlite-native-video-capture = { path = "crates/native-video-capture" }
 aes = "0.8"
 cbc = "0.1"
 cipher = "0.4"

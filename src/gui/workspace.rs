@@ -239,7 +239,6 @@ impl ZaloGuiApp {
     }
 
     pub(super) fn render_chat_workspace(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
-        // Responsive breakpoints based on live viewport width
         let screen_rect = ctx.screen_rect();
         let screen_w = screen_rect.width();
         let is_compact_w = screen_w < 880.0;
@@ -262,7 +261,6 @@ impl ZaloGuiApp {
             )
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
-                    // User Avatar Button with Cutout Online Status Dot
                     let (av_rect, av_resp) =
                         ui.allocate_exact_size(Vec2::new(40.0, 40.0), Sense::click());
                     let user_disp = if self.user_name.is_empty() {
@@ -313,7 +311,6 @@ impl ZaloGuiApp {
 
                     ui.add_space(18.0);
 
-                    // Navigation Icon 1: Tin nhắn (All / Active Chat)
                     let is_msg_nav = !self.feed_modal_open
                         && !self.contacts_view_open
                         && self.thread_filter == ThreadFilter::All;
@@ -393,7 +390,6 @@ impl ZaloGuiApp {
 
                     ui.add_space(6.0);
 
-                    // Navigation Icon 2: Danh bạ (Unified Friends + Groups + Invites matching Zalo PC)
                     let direct_cnt = self
                         .threads
                         .iter()
@@ -440,7 +436,6 @@ impl ZaloGuiApp {
 
                     ui.add_space(6.0);
 
-                    // Navigation Icon 3: Cloud của tôi
                     let is_cloud_selected = !self.feed_modal_open
                         && !self.contacts_view_open
                         && self
@@ -497,7 +492,6 @@ impl ZaloGuiApp {
 
                     ui.add_space(6.0);
 
-                    // Navigation Icon 4: Nhật ký (Social Feed & Profile)
                     let (nav4_rect, nav4_resp) =
                         ui.allocate_exact_size(Vec2::new(42.0, 42.0), Sense::click());
                     if self.feed_modal_open {
@@ -540,7 +534,6 @@ impl ZaloGuiApp {
                     let rem_h = (ui.available_height() - 100.0).max(12.0);
                     ui.add_space(rem_h);
 
-                    // Bottom Action 1: Background Sync Indicator Icon
                     let (sync_rect, sync_resp) =
                         ui.allocate_exact_size(Vec2::new(40.0, 40.0), Sense::click());
                     if sync_resp.hovered() {
@@ -586,7 +579,6 @@ impl ZaloGuiApp {
                     ui.add_space(6.0);
 
                     // Bottom Action 2: Theme / Settings Icon
-                    // Bottom Action 2: Settings Modal Button
                     let has_upd_badge = self
                         .update_info
                         .as_ref()
@@ -793,7 +785,6 @@ impl ZaloGuiApp {
                             });
                             ui.add_space(6.0);
                         } else {
-                            // Search Box + Quick Phone Lookup (`+👤`) + Collapse Rail (`«`) Button
                             let avail_row_w = ui.available_width();
                             let mut trigger_phone_lookup: Option<String> = None;
                             let mut active_search_chips: Vec<String> = Vec::new();
@@ -944,7 +935,6 @@ impl ZaloGuiApp {
                                     }
                                 }
 
-                                // Add Friend / Lookup by Phone Button (`+👤`)
                                 let (add_rect, add_resp) =
                                     ui.allocate_exact_size(Vec2::new(32.0, 32.0), Sense::click());
                                 ui.painter().rect_filled(
@@ -997,7 +987,6 @@ impl ZaloGuiApp {
                                     }
                                 }
 
-                                // Collapse Sidebar to Icon Rail Button (`«`)
                                 let (col_rect, col_resp) =
                                     ui.allocate_exact_size(Vec2::new(28.0, 32.0), Sense::click());
                                 ui.painter().rect_filled(
@@ -1250,7 +1239,6 @@ impl ZaloGuiApp {
                                                     next_active = Some(fname.clone());
                                                 }
                                             }
-                                            // Nút mở quản lý folders.
                                             if ui
                                                 .small_button("⚙")
                                                 .on_hover_text("Quản lý Chat Folders")
@@ -1412,7 +1400,6 @@ impl ZaloGuiApp {
                                 ThreadFilter::Direct => !t.is_group,
                                 ThreadFilter::Groups => t.is_group,
                             };
-                            // Chat Folders (WaveA3): folder active lọc thêm theo rule.
                             let pass_folder = self.thread_passes_active_folder(t);
                             let not_hidden = !thread_hidden || !query.is_empty();
                             // Like official Zalo: hide contacts that have never had any messages unless
@@ -1620,7 +1607,6 @@ impl ZaloGuiApp {
                                 ui.painter().rect_filled(bar_rect, Rounding::same(1.5), pal.primary);
                             }
 
-                            // Avatar circle with real user/group image & Cutout Status Dot
                             let av_radius = if sidebar_is_rail { 19.0 } else { 22.0 };
                             let avatar_center = if sidebar_is_rail {
                                 row_rect.center()
@@ -2308,7 +2294,6 @@ impl ZaloGuiApp {
                             }
                         }
 
-                        // Global Message Content Matches (`Tin nhắn tìm thấy`)
                         if !msg_hits.is_empty() {
                             ui.add_space(8.0);
                             ui.horizontal(|ui| {
@@ -2661,7 +2646,6 @@ impl ZaloGuiApp {
                 }
             });
 
-        // Extract lightweight metadata for Header, Right Info Drawer, and Central Chat Stream
         let thread_meta = self.threads.get(self.selected_thread_index).map(|t| {
             (
                 t.id.clone(),
@@ -2837,7 +2821,6 @@ impl ZaloGuiApp {
                     })
                     .unwrap_or_default();
 
-                // Extract shared Files / Videos from messages
                 let shared_files: Vec<(String, String, String, &'static str, Color32, String, String)> = self
                     .threads
                     .get(self.selected_thread_index)
@@ -3055,7 +3038,6 @@ impl ZaloGuiApp {
                                     );
                                     ui.add_space(10.0);
 
-                                    // Name + Edit Alias Pencil button (like Zalo)
                                     let rename_open_id = Id::new(("drw_rename_open", d_id.as_str()));
                                     let rename_buf_id = Id::new(("drw_rename_buf", d_id.as_str()));
                                     let mut is_renaming: bool =
@@ -3214,7 +3196,6 @@ impl ZaloGuiApp {
 
                                     ui.add_space(14.0);
 
-                                    // 4 Circular Icon Action Buttons (matching native Zalo Desktop)
                                     let now_unix_drawer = crate::login::unix_now() as i64;
                                     let (d_pres_muted, d_unread_muted, d_unread_until) =
                                         drawer_thread_muted.unwrap_or((false, false, None));
@@ -3234,7 +3215,6 @@ impl ZaloGuiApp {
                                         ui.spacing_mut().item_spacing.x = 0.0;
                                         ui.add_space(10.0);
 
-                                        // Helper closure to draw 1 circular Zalo icon + 2-line caption
                                         let draw_circle_action =
                                             |ui: &mut egui::Ui,
                                              icon: &str,
@@ -3464,7 +3444,6 @@ impl ZaloGuiApp {
                                     });
 
                                     ui.add_space(6.0);
-                                    // Compact utility pills (Đồng bộ · Tin đánh dấu · Đã lưu)
                                     let pill_gap = 6.0_f32;
                                     let pill_pad = 14.0_f32;
                                     let pill_w =
@@ -3821,7 +3800,6 @@ impl ZaloGuiApp {
                             ui.painter().rect_filled(sep_m, Rounding::ZERO, pal.bg_app);
                         }
 
-                        // ── SECTION 2: Bảng tin nhóm / Bảng tin hội thoại (Zalo style) ──
                         {
                             let sec_board_id = Id::new(("drw_sec_board", d_id.as_str()));
                             let mut sec_board_open: bool =
@@ -3869,7 +3847,6 @@ impl ZaloGuiApp {
 
                                     if sec_board_open {
                                         ui.add_space(8.0);
-                                        // Row 1: Danh sách nhắc hẹn
                                         let rem_resp = ui
                                             .horizontal(|ui| {
                                                 ui.label(
@@ -3893,7 +3870,6 @@ impl ZaloGuiApp {
                                         }
 
                                         ui.add_space(8.0);
-                                        // Row 2: Ghi chú, ghim, bình chọn
                                         let pin_note_resp = ui
                                             .horizontal(|ui| {
                                                 ui.label(
@@ -4171,7 +4147,6 @@ impl ZaloGuiApp {
                                             .size(11.0)
                                             .color(pal.text_secondary),
                                         );
-                                        // Bar mini 7 ngày (rect vẽ tay, cũ → mới).
                                         let max_day = st.daily.iter().max().copied().unwrap_or(0);
                                         if max_day > 0 {
                                             let (bar_rect, _) = ui.allocate_exact_size(
