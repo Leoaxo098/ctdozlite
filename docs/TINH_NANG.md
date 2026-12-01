@@ -29,7 +29,7 @@ Cột **Issue** trỏ tới nơi đang theo dõi. Nếu issue đã đóng, tính
 | Đăng xuất | ✅ | Chỉ xoá phiên xác thực, giữ nguyên lịch sử cục bộ `zalo_history.db` | [#21](https://github.com/ctdoteam1110/ctdozlite/issues/21) |
 | Nhiều tài khoản / thư mục dữ liệu riêng | ✅ | Hỗ trợ chuyển đổi đa tài khoản trong GUI, `--data-dir <PATH>`, `--profile <NAME>` hoặc `CTDOZLITE_DATA_DIR` | [#30](https://github.com/ctdoteam1110/ctdozlite/issues/30) |
 | Khóa ứng dụng PIN 4 số (App Lock) | ✅ | Khóa nhanh `Ctrl+L`, modal thiết lập nhanh, tự khóa idle/sleep, ẩn thông báo & cách ly cuộc gọi khi khóa | [#110](https://github.com/ctdoteam1110/ctdozlite/issues/110), [#211](https://github.com/ctdoteam1110/ctdozlite/issues/211) |
-| Chặn mở trùng cửa sổ (Single-Instance) | 🟡 | Đã hỗ trợ theo thư mục dữ liệu trên Linux/macOS (`PR #182`); Windows đang lên kế hoạch | [#182](https://github.com/ctdoteam1110/ctdozlite/pull/182) |
+| Chặn mở trùng cửa sổ (Single-Instance) | ✅ | Đã hỗ trợ theo thư mục dữ liệu trên Linux/macOS (`PR #182`); Windows (khóa file + sự kiện hiển thị cửa sổ) mới bổ sung, ít được kiểm thử thực tế | [#182](https://github.com/ctdoteam1110/ctdozlite/pull/182) |
 
 ---
 
@@ -78,7 +78,7 @@ Cột **Issue** trỏ tới nơi đang theo dõi. Nếu issue đã đóng, tính
 | Tính năng | Trạng thái | Ghi chú | Issue |
 |---|---|---|---|
 | Авто-Reply (Tự động trả lời theo từ khóa) | ✅ | Cấu hình trong **Cài đặt → Tiện ích (`autoreply_rules.json`)** | [#35](https://github.com/ctdoteam1110/ctdozlite/issues/35) |
-| Local HTTP REST API (`127.0.0.1`) | ✅ | Chạy với `--api-port <PORT>` hoặc `CTDOZLITE_API_PORT` (`/api/v1/status`, `/threads`, `/messages`, `/send`, `/schedule`, `/autoreply`) | [#35](https://github.com/ctdoteam1110/ctdozlite/issues/35) |
+| Local HTTP REST API (`127.0.0.1`) | ✅ | Chạy với `--api-port <PORT>` hoặc `CTDOZLITE_API_PORT`. Từ v0.1.5, cần đặt `CTDOZLITE_API_TOKEN` và gửi token Bearer. | [#35](https://github.com/ctdoteam1110/ctdozlite/issues/35) |
 | Model Context Protocol (MCP Server) | ✅ | Chạy `--mcp` (stdio JSON-RPC 2.0) hoặc gọi `POST /api/v1/mcp` để tích hợp Claude Desktop / Cursor / AI Agent | [#35](https://github.com/ctdoteam1110/ctdozlite/issues/35) |
 | Kịch bản tự động Rhai (`ThreadScript`) & LLM Agent | ✅ | Chạy script Rhai theo từng hội thoại (`src/thread_script.rs`) & TUI LLM Agent loop (`src/agent.rs`, `src/llm.rs`) | [#137](https://github.com/ctdoteam1110/ctdozlite/pull/137), [#144](https://github.com/ctdoteam1110/ctdozlite/pull/144) |
 | Cầu nối 2 chiều Telegram ↔ Zalo | ✅ | Đồng bộ tin nhắn hai chiều giữa Telegram bot và Zalo kèm LRU echo-guard (`src/tg_bridge.rs`) | [#143](https://github.com/ctdoteam1110/ctdozlite/pull/143) |

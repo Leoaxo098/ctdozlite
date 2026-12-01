@@ -1,6 +1,6 @@
 [package]
 name = "ctdozlite"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 authors = ["TIPC1110 <tienichpc1110@gmail.com>", "Đỗ Thành (thanhdo1110) <https://github.com/thanhdo1110>"]
 description = "Lightweight, high-performance native Zalo PC client written in Rust (zero Node.js, zero Electron)"
@@ -61,8 +61,11 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
     "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

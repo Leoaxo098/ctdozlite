@@ -233,10 +233,10 @@ fn main() -> Result<()> {
             }
             Ok(single_instance::Acquired::AlreadyRunning) => {
                 // This process exits right away, so the in-memory log would lose it.
-                if let Err(err) = single_instance::notify_running(here) {
-                    eprintln!("ctdozlite: không gọi được cửa sổ đang chạy: {err}");
+                match single_instance::notify_running(here) {
+                    Ok(()) => println!("ℹ️ ctdozlite đang chạy, đã mở lại cửa sổ hiện có."),
+                    Err(err) => eprintln!("ctdozlite: không gọi được cửa sổ đang chạy: {err}"),
                 }
-                println!("ℹ️ ctdozlite đang chạy, đã mở lại cửa sổ hiện có.");
                 return Ok(());
             }
             // Fail open: a broken lock file must not keep the app from starting.

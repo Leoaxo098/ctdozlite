@@ -7,6 +7,9 @@ use windows_sys::{
     core::w,
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        Graphics::Gdi::{
+            CreateRectRgn, DeleteObject, RedrawWindow, SetWindowRgn, RDW_INTERNALPAINT,
+        },
         System::LibraryLoader::GetModuleHandleW,
         UI::{Shell::*, WindowsAndMessaging::*},
     },
@@ -28,6 +31,7 @@ pub(super) enum Action {
 
 struct Callbacks {
     ctx: egui::Context,
+    main_window: HWND,
     taskbar_created: u32,
     action: Cell<Option<Action>>,
 }
@@ -42,7 +46,7 @@ pub(super) struct Tray {
     message_alerts: super::TrayMessageAlerts,
 }
 
-/// The main window retains its normal placement while parked as a tool window.
+/// The main window stays iconic for repaint events, with an empty region to hide its minimized bar.
 struct ParkedWindow {
     hwnd: HWND,
     style: isize,
@@ -70,14 +74,31 @@ impl ParkedWindow {
 
     fn park(&self) -> io::Result<()> {
         let tray_style = (self.style | WS_EX_TOOLWINDOW as isize) & !(WS_EX_APPWINDOW as isize);
-        // SAFETY: This runs on the main window's owning thread.
+        // SAFETY: The GUI thread owns the window and any region Win32 has not taken.
         unsafe {
             ShowWindow(self.hwnd, SW_HIDE);
             SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, tray_style);
-            if GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) != tray_style {
+            let applied = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            if (applied & WS_EX_TOOLWINDOW as isize) == 0
+                || (applied & WS_EX_APPWINDOW as isize) != 0
+            {
                 self.restore();
                 return Err(io::Error::other(
                     "Windows did not apply the tray window style",
+                ));
+            }
+            let region = CreateRectRgn(0, 0, 0, 0);
+            if region.is_null() {
+                self.restore();
+                return Err(io::Error::other(
+                    "Windows could not create an empty window region",
+                ));
+            }
+            if SetWindowRgn(self.hwnd, region, 0) == 0 {
+                DeleteObject(region);
+                self.restore();
+                return Err(io::Error::other(
+                    "Windows could not hide the minimized window",
                 ));
             }
             ShowWindow(self.hwnd, SW_SHOWMINNOACTIVE);
@@ -101,6 +122,7 @@ impl ParkedWindow {
         // SAFETY: The app still owns hwnd and placement was read from this window.
         unsafe {
             ShowWindow(self.hwnd, SW_HIDE);
+            SetWindowRgn(self.hwnd, null_mut(), 0);
             SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, self.style);
             if SetWindowPlacement(self.hwnd, &placement) == 0 {
                 ShowWindow(self.hwnd, SW_RESTORE);
@@ -119,7 +141,12 @@ impl Tray {
         // SAFETY: The GUI thread owns the class and keeps callbacks alive until DestroyWindow.
         unsafe {
             let instance = GetModuleHandleW(std::ptr::null());
-            let icon = LoadIconW(instance, 1_usize as windows_sys::core::PCWSTR);
+            let loaded_icon = LoadIconW(instance, 1_usize as windows_sys::core::PCWSTR);
+            let icon = if loaded_icon.is_null() {
+                LoadIconW(null_mut(), IDI_APPLICATION)
+            } else {
+                loaded_icon
+            };
             let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
             if icon.is_null() || taskbar_created == 0 {
                 return Err(io::Error::last_os_error());
@@ -135,6 +162,7 @@ impl Tray {
             }
             let callbacks = Rc::new(Callbacks {
                 ctx: ctx.clone(),
+                main_window: parked_window.hwnd,
                 taskbar_created,
                 action: Cell::new(None),
             });
@@ -169,7 +197,10 @@ impl Tray {
                 tray.parked_window.park()?;
                 Ok(tray)
             } else {
-                Err(io::Error::other("Windows did not register the tray icon"))
+                Err(io::Error::other(format!(
+                    "Windows did not register the tray icon: {}",
+                    io::Error::last_os_error()
+                )))
             }
         }
     }
@@ -193,15 +224,26 @@ impl Tray {
 
     /// Reinstall the icon after Explorer has discarded its notification area.
     pub(super) fn register(&self) -> bool {
-        let mut data = icon_data(self.hwnd);
-        data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
-        data.hIcon = self.icon;
-        data.uCallbackMessage = TRAY_MESSAGE;
-        data.szTip = wide_text("ctdozlite");
-        data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-        // SAFETY: The callback window is live, and data is initialized for both calls.
+        let mut add_data = icon_data(self.hwnd);
+        add_data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        add_data.hIcon = self.icon;
+        add_data.uCallbackMessage = TRAY_MESSAGE;
+        add_data.szTip = wide_text("ctdozlite");
+        // SAFETY: The callback window is live, and structs are initialized for Shell_NotifyIconW.
         unsafe {
-            Shell_NotifyIconW(NIM_ADD, &data) != 0 && Shell_NotifyIconW(NIM_SETVERSION, &data) != 0
+            if Shell_NotifyIconW(NIM_ADD, &add_data) == 0 {
+                return false;
+            }
+            let mut ver_data = icon_data(self.hwnd);
+            ver_data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+            if Shell_NotifyIconW(NIM_SETVERSION, &ver_data) == 0 {
+                return false;
+            }
+            let mut tip_data = icon_data(self.hwnd);
+            tip_data.uFlags = NIF_TIP | NIF_SHOWTIP;
+            tip_data.szTip = wide_text("ctdozlite");
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &tip_data);
+            true
         }
     }
 
@@ -272,7 +314,9 @@ unsafe extern "system" fn window_proc(
             } else if message == TRAY_MESSAGE {
                 let event = (lparam as u32) & 0xffff;
                 match event {
-                    NIN_SELECT | KEY_SELECT | NIN_BALLOONUSERCLICK => Some(Action::Open),
+                    WM_LBUTTONUP | NIN_SELECT | KEY_SELECT | NIN_BALLOONUSERCLICK => {
+                        Some(Action::Open)
+                    }
                     WM_CONTEXTMENU => {
                         let ptr = callbacks as *const Callbacks;
                         Rc::increment_strong_count(ptr);
@@ -300,6 +344,15 @@ fn queue_action(callbacks: &Callbacks, action: Action) {
     let queued = callbacks.action.get();
     if queued != Some(Action::Quit) && (action != Action::ExplorerRestarted || queued.is_none()) {
         callbacks.action.set(Some(action));
+        // SAFETY: The GUI thread owns the main window, and the redraw only queues a paint.
+        unsafe {
+            let _ = RedrawWindow(
+                callbacks.main_window,
+                std::ptr::null(),
+                null_mut(),
+                RDW_INTERNALPAINT,
+            );
+        }
         callbacks.ctx.request_repaint();
     }
 }
