@@ -741,7 +741,6 @@ const ZALO_FRAG_INDICATOR: u8 = 0x1C;
 /// Max RTP payload per packet (2-byte fragment header included). Peer packets reached 1212; 1200 is the
 /// threshold that reproduces its split sizes. Whether the relay/peer accepts it from us is unverified.
 const RTP_MAX_PAYLOAD: usize = 1200;
-const ZALO_FRAG_BUF_MAX: usize = 1 << 20;
 const VIDEO_IDR_INTERVAL_FRAMES: u32 = 15;
 
 /// Valid libx264-encoded H.264 Constrained Baseline (320x240, 15 fps) SPS/PPS/IDR/P-slice NAL units
@@ -894,14 +893,6 @@ fn annexb_au(nals: &[&[u8]]) -> Vec<u8> {
     v
 }
 
-fn is_annexb(p: &[u8]) -> bool {
-    p.starts_with(&[0, 0, 0, 1]) || p.starts_with(&[0, 0, 1])
-}
-
-fn is_zalo_frag(p: &[u8]) -> bool {
-    p.len() >= 2 && (p[0] & 0x1F) == 28 && (p[1] & 0x1F) == 0
-}
-
 /// True if the Annex-B access unit contains a NAL unit whose type is in `types`.
 fn au_has_nal_type(au: &[u8], types: &[u8]) -> bool {
     let mut i = 0usize;
@@ -921,11 +912,6 @@ fn au_has_nal_type(au: &[u8], types: &[u8]) -> bool {
 /// True if the Annex-B access unit contains an IDR slice (NAL type 5).
 fn au_has_idr(au: &[u8]) -> bool {
     au_has_nal_type(au, &[5])
-}
-
-/// True if the access unit can start decoding: it carries an IDR slice (5) or an SPS (7).
-fn au_is_sync_point(au: &[u8]) -> bool {
-    au_has_nal_type(au, &[5, 7])
 }
 
 /// Split one Annex-B access unit into Zalo video payloads: `(pt, payload)` per RTP packet.
@@ -964,47 +950,6 @@ fn packetize_zalo_au(au: &[u8], max_payload: usize) -> Vec<(u8, Vec<u8>)> {
             (pt, v)
         })
         .collect()
-}
-
-/// Feed one video RTP payload to the decoder channel. Dispatch is by content (unambiguous: RFC 6184
-/// never starts with byte `0x00` and never uses FU type 0): Annex-B access unit, Zalo fragment, else RFC 6184.
-fn depacketize_h264(
-    payload: &[u8],
-    frag_buf: &mut Vec<u8>,
-    h264_tx: &std::sync::mpsc::SyncSender<Vec<u8>>,
-) {
-    if payload.is_empty() {
-        return;
-    }
-    if is_annexb(payload) {
-        frag_buf.clear();
-        let _ = h264_tx.try_send(payload.to_vec());
-        return;
-    }
-    if is_zalo_frag(payload) {
-        let flags = payload[1];
-        let body = &payload[2..];
-        if flags & 0x80 != 0 {
-            frag_buf.clear();
-            frag_buf.extend_from_slice(body);
-        } else if !frag_buf.is_empty() {
-            frag_buf.extend_from_slice(body);
-        } else {
-            return; // first fragment lost: drop the rest of this access unit
-        }
-        if frag_buf.len() > ZALO_FRAG_BUF_MAX {
-            frag_buf.clear();
-            return;
-        }
-        if flags & 0x40 != 0 {
-            let done = std::mem::take(frag_buf);
-            if !done.is_empty() {
-                let _ = h264_tx.try_send(done);
-            }
-        }
-        return;
-    }
-    depacketize_rfc6184_h264(payload, frag_buf, h264_tx);
 }
 
 /// RFC 6184 packetization of one NAL unit (header byte included, no start code).
@@ -1915,9 +1860,9 @@ fn run_media_loop(
     gui_tx: Option<crate::gui::GuiTx>,
     egui_ctx: Option<eframe::egui::Context>,
 ) {
-    let (h264_tx, h264_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(120);
+    let h264_queue = Arc::new(ctdozlite_native_video_ingress::decode_queue::DecodeQueue::default());
     let (cam_au_tx, cam_au_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
-    let video_synced = Arc::new(AtomicBool::new(false));
+    let video_synced = h264_queue.synced.clone();
     let want_keyframe = Arc::new(AtomicBool::new(false));
     let mut decoder_active = false;
     let tex_key = if slot_idx == 0 {
@@ -1927,10 +1872,10 @@ fn run_media_loop(
     };
     if let (Some(tx), Some(ctx)) = (gui_tx.clone(), egui_ctx.clone()) {
         let stop_v = stop.clone();
-        let synced_v = video_synced.clone();
+        let queue = h264_queue.clone();
         decoder_active = true;
         thread::spawn(move || {
-            run_h264_ffmpeg_decoder(stop_v, h264_rx, tx, ctx, synced_v, tex_key);
+            run_native_h264_decoder(stop_v, queue, tx, ctx, tex_key);
         });
     }
     let gui_tx_extra = gui_tx.clone();
@@ -1945,7 +1890,7 @@ fn run_media_loop(
             egui_ctx,
         );
     }
-    let mut fu_a_buf: Vec<u8> = Vec::with_capacity(65536);
+    let mut video_ingress = ctdozlite_native_video_ingress::ingress::VideoIngress::new();
     let host = cpal::default_host();
     let preferred_mic = selected_mic_device();
     let input_dev = host
@@ -2153,8 +2098,8 @@ fn run_media_loop(
     let mut extra_vid_streams: Vec<(
         u32,
         String,
-        Vec<u8>,
-        std::sync::mpsc::SyncSender<Vec<u8>>,
+        ctdozlite_native_video_ingress::ingress::VideoIngress,
+        Arc<ctdozlite_native_video_ingress::decode_queue::DecodeQueue>,
         Option<std::time::Instant>,
     )> = Vec::new();
     let mut room_partners: Vec<u32> = Vec::new();
@@ -2596,8 +2541,10 @@ fn run_media_loop(
                         rx_audio.update(h.seq);
                         peer_ssrc = h.ssrc;
                     } else if matches!(pt, 96 | 97 | VIDEO_PT_FRAG | 121 | 122) {
-                        if rx_video.update(h.seq) {
-                            pli_gap = true; // hole in the peer's video: ask for a keyframe
+                        if ctdozlite_native_video_ingress::recovery::is_primary_stream(primary_video_ssrc, h.ssrc)
+                            && rx_video.update(h.seq)
+                        {
+                            pli_gap = true;
                         }
                         peer_ssrc = h.ssrc;
                     }
@@ -2650,7 +2597,7 @@ fn run_media_loop(
                         }
                         last_primary_vid_rx = Some(std::time::Instant::now());
                         if let Some(payload) = dec_vid_payload.as_deref() {
-                            depacketize_h264(payload, &mut fu_a_buf, &h264_tx);
+                            let _ = ctdozlite_native_video_ingress::receiver::receive_packet(&mut video_ingress, &h264_queue, inner_rtp, payload);
                         }
                     } else if slot_idx == 0 {
                         let stream_pos = extra_vid_streams
@@ -2665,19 +2612,17 @@ fn run_media_loop(
                                 let stream_num = extra_vid_streams.len() + 1;
                                 let tex_key = format!("call_remote_video_{stream_num}");
                                 let tex_key_cl = tex_key.clone();
-                                let (tx_n, rx_n) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+                                let queue = Arc::new(ctdozlite_native_video_ingress::decode_queue::DecodeQueue::default());
+                                let decoder_queue = queue.clone();
                                 let stop_vn = stop.clone();
-                                let synced_vn = Arc::new(AtomicBool::new(false));
                                 thread::spawn(move || {
-                                    run_h264_ffmpeg_decoder(
-                                        stop_vn, rx_n, tx, ctx, synced_vn, tex_key_cl,
-                                    );
+                                    run_native_h264_decoder(stop_vn, decoder_queue, tx, ctx, tex_key_cl);
                                 });
                                 extra_vid_streams.push((
                                     pkt_ssrc,
                                     tex_key,
-                                    Vec::with_capacity(65536),
-                                    tx_n,
+                                    ctdozlite_native_video_ingress::ingress::VideoIngress::new(),
+                                    queue,
                                     None,
                                 ));
                                 Some(extra_vid_streams.len() - 1)
@@ -2689,10 +2634,10 @@ fn run_media_loop(
                         };
                         if let Some(i) = idx {
                             if let Some(payload) = dec_vid_payload.as_deref() {
-                                let (_, _, ref mut fbuf, ref tx_n, ref mut last_rx) =
+                                let (_, _, ref mut ingress, ref queue, ref mut last_rx) =
                                     extra_vid_streams[i];
                                 *last_rx = Some(std::time::Instant::now());
-                                depacketize_h264(payload, fbuf, tx_n);
+                                let _ = ctdozlite_native_video_ingress::receiver::receive_packet(ingress, queue, inner_rtp, payload);
                             }
                         }
                     }
@@ -2722,53 +2667,66 @@ fn run_media_loop(
         wl.tick();
         // Live log (call at 18:28 UTC): the peer sent only P frames, no SPS/IDR ever arrived, ffmpeg printed
         // "non-existing PPS 0 referenced" for all of them and decoded 0 frames; we never sent a PLI back.
+        let pli_targets = if last_pli.elapsed() >= Duration::from_millis(500) {
+            ctdozlite_native_video_ingress::recovery::keyframe_targets(
+                primary_video_ssrc,
+                peer_ssrc,
+                !video_synced.load(Ordering::Acquire) || pli_gap,
+                extra_vid_streams.iter().map(|(stream, _, _, queue, last_rx)| {
+                    (*stream, last_rx.is_some(), queue.synced.load(Ordering::Acquire))
+                }),
+            )
+        } else {
+            Vec::new()
+        };
         if (is_video || cam_enabled.load(Ordering::Relaxed))
             && decoder_active
             && (rx_video.started || rx_audio.started)
-            && peer_ssrc != 0
-            && (!video_synced.load(Ordering::Relaxed) || pli_gap)
+            && !pli_targets.is_empty()
             && last_pli.elapsed() >= Duration::from_millis(500)
         {
             last_pli = std::time::Instant::now();
             pli_gap = false;
             if let (Some(ref rtcp_s), Some(target)) = (&udp_rtcp_sock, rtcp_sock_addr) {
                 let rtcp_sender = udp_rtp_sock.as_ref().unwrap_or(rtcp_s);
-                // Compound packet: empty RR first (RFC 3550 6.1), then the PLI.
-                let mut pkt = vec![0x80u8, 201, 0, 1];
-                pkt.extend_from_slice(&ssrc.to_be_bytes());
-                pkt.extend_from_slice(&build_pli(ssrc, peer_ssrc));
-                if relay_token != 0 {
-                    let rtcp_type: u8 = 0x0F; // `ZRTPPacket::initZRTPPacketVideo` (`isRtcp=true`)
-                    let mut wire = Vec::with_capacity(5 + pkt.len());
-                    wire.push(rtcp_type);
-                    wire.extend_from_slice(&relay_token.to_le_bytes());
-                    wire.extend_from_slice(&pkt);
-                    send_dgram(rtcp_sender, &wire, target, &mut txs);
-                    if let Some(rtarget) = rtp_sock_addr {
-                        if rtarget != target {
-                            send_dgram(rtcp_sender, &wire, rtarget, &mut txs);
+                for requested_ssrc in pli_targets {
+                    // Compound packet: empty RR first (RFC 3550 6.1), then the PLI.
+                    let mut pkt = vec![0x80u8, 201, 0, 1];
+                    pkt.extend_from_slice(&ssrc.to_be_bytes());
+                    pkt.extend_from_slice(&build_pli(ssrc, requested_ssrc));
+                    if relay_token != 0 {
+                        let rtcp_type: u8 = 0x0F; // `ZRTPPacket::initZRTPPacketVideo` (`isRtcp=true`)
+                        let mut wire = Vec::with_capacity(5 + pkt.len());
+                        wire.push(rtcp_type);
+                        wire.extend_from_slice(&relay_token.to_le_bytes());
+                        wire.extend_from_slice(&pkt);
+                        send_dgram(rtcp_sender, &wire, target, &mut txs);
+                        if let Some(rtarget) = rtp_sock_addr {
+                            if rtarget != target {
+                                send_dgram(rtcp_sender, &wire, rtarget, &mut txs);
+                            }
                         }
+                        wl.rtcp(
+                            ">",
+                            crate::voip_log::Via::RtcpSock,
+                            rtcp_type,
+                            wire.len(),
+                            &rtcp_addr,
+                            &pkt,
+                        );
+                    } else {
+                        send_dgram(rtcp_sender, &pkt, target, &mut txs);
+                        wl.rtcp(
+                            ">",
+                            crate::voip_log::Via::RtcpSock,
+                            pkt[0],
+                            pkt.len(),
+                            &rtcp_addr,
+                            &pkt,
+                        );
                     }
-                    wl.rtcp(
-                        ">",
-                        crate::voip_log::Via::RtcpSock,
-                        rtcp_type,
-                        wire.len(),
-                        &rtcp_addr,
-                        &pkt,
-                    );
-                } else {
-                    send_dgram(rtcp_sender, &pkt, target, &mut txs);
-                    wl.rtcp(
-                        ">",
-                        crate::voip_log::Via::RtcpSock,
-                        pkt[0],
-                        pkt.len(),
-                        &rtcp_addr,
-                        &pkt,
-                    );
+                    pli_sent += 1;
                 }
-                pli_sent += 1;
             }
         }
         let gap = last_iter.elapsed();
@@ -2802,68 +2760,9 @@ fn run_media_loop(
     drop(output_stream);
 }
 
-/// Reassemble RFC 6184 H.264 RTP payloads (Single NAL 1..23, STAP-A 24, FU-A 28) into Annex-B (`00 00 00 01`) byte stream.
-fn depacketize_rfc6184_h264(
-    payload: &[u8],
-    fu_a_buf: &mut Vec<u8>,
-    h264_tx: &std::sync::mpsc::SyncSender<Vec<u8>>,
-) {
-    if payload.is_empty() {
-        return;
-    }
-    let nal_type = payload[0] & 0x1F;
-    match nal_type {
-        1..=23 => {
-            let mut annexb = Vec::with_capacity(4 + payload.len());
-            annexb.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
-            annexb.extend_from_slice(payload);
-            let _ = h264_tx.try_send(annexb);
-        }
-        24 => {
-            // STAP-A: multiple NAL units prefixed by u16 BE length
-            let mut idx = 1usize;
-            let mut annexb = Vec::new();
-            while idx + 2 <= payload.len() {
-                let sz = u16::from_be_bytes([payload[idx], payload[idx + 1]]) as usize;
-                idx += 2;
-                if sz > 0 && idx + sz <= payload.len() {
-                    annexb.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
-                    annexb.extend_from_slice(&payload[idx..idx + sz]);
-                    idx += sz;
-                } else {
-                    break;
-                }
-            }
-            if !annexb.is_empty() {
-                let _ = h264_tx.try_send(annexb);
-            }
-        }
-        28 if payload.len() >= 2 => {
-            let fu_ind = payload[0];
-            let fu_hdr = payload[1];
-            let start_bit = (fu_hdr & 0x80) != 0;
-            let end_bit = (fu_hdr & 0x40) != 0;
-            let orig_nal_hdr = (fu_ind & 0xE0) | (fu_hdr & 0x1F);
-            if start_bit {
-                fu_a_buf.clear();
-                fu_a_buf.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, orig_nal_hdr]);
-                fu_a_buf.extend_from_slice(&payload[2..]);
-            } else if !fu_a_buf.is_empty() {
-                fu_a_buf.extend_from_slice(&payload[2..]);
-                if end_bit {
-                    let completed = std::mem::take(fu_a_buf);
-                    let _ = h264_tx.try_send(completed);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
 /// Access Unit Delimiter NAL (`primary_pic_type=7`), written before every access unit sent to ffmpeg.
 const H264_AUD: &[u8] = &[0, 0, 0, 1, 0x09, 0xf0];
 
-/// Spawn a headless `ffmpeg` pipe to decode incoming H.264 Annex-B NAL units into `480×360` RGBA frames.
 /// Trim black letterbox/pillarbox borders added by `ffmpeg pad` so the returned RGBA buffer
 /// has the exact aspect ratio of the active video content with zero black bars.
 fn trim_black_borders(rgba: &[u8], w: usize, h: usize) -> (usize, usize, Vec<u8>) {
@@ -2928,215 +2827,46 @@ fn trim_black_borders(rgba: &[u8], w: usize, h: usize) -> (usize, usize, Vec<u8>
     (cw, ch, out)
 }
 
-fn run_h264_ffmpeg_decoder(
+fn run_native_h264_decoder(
     stop: Arc<AtomicBool>,
-    h264_rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    queue: Arc<ctdozlite_native_video_ingress::decode_queue::DecodeQueue>,
     gui_tx: VideoFrameTx,
     egui_ctx: eframe::egui::Context,
-    synced: Arc<AtomicBool>,
     tex_key: String,
 ) {
-    use std::io::{Read, Write};
-    use std::process::{Child, Stdio};
-    use std::sync::atomic::AtomicU64;
-
-    const VID_W: usize = 640;
-    const VID_H: usize = 480;
-    const FRAME_BYTES: usize = VID_W * VID_H * 4;
-
-    fn spawn_ffmpeg_h264_child() -> Option<Child> {
-        let mut cmd = ffmpeg_command();
-        cmd.args([
-            "-hide_banner",
-            "-loglevel",
-            "warning",
-            "-flags",
-            "low_delay",
-            "-probesize",
-            "32",
-            "-analyzeduration",
-            "0",
-            "-f",
-            "h264",
-            "-i",
-            "pipe:0",
-            "-vf",
-            "scale=640:480:force_original_aspect_ratio=decrease:flags=lanczos,pad=640:480:(ow-iw)/2:(oh-ih)/2:black",
-            "-fps_mode",
-            "passthrough",
-            "-pix_fmt",
-            "rgba",
-            "-f",
-            "rawvideo",
-            "pipe:1",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-        match cmd.spawn() {
-            Ok(c) => Some(c),
-            Err(e) => {
-                crate::voip_log::line("VDEC", format!("ffmpeg spawn failed: {e}"));
-                None
+    let mut decoder = match ctdozlite_native_video_codec::VideoDecoder::new() {
+        Ok(decoder) => decoder,
+        Err(error) => {
+            crate::voip_log::line("VDEC", format!("native decoder initialization failed: {error}"));
+            return;
+        }
+    };
+    while !stop.load(Ordering::Acquire) {
+        let (reset, unit) = queue.pop(Duration::from_millis(100));
+        if reset {
+            if let Err(error) = decoder.reset() {
+                crate::voip_log::line("VDEC", format!("native decoder reset failed: {error}"));
+                break;
+            }
+        }
+        let Some(unit) = unit else { continue; };
+        match decoder.decode(&unit) {
+            Ok(Some(frame)) => {
+                let image = eframe::egui::ColorImage::from_rgba_unmultiplied(
+                    [frame.width, frame.height], &frame.rgba,
+                );
+                queue.commit_frame(|| {
+                    emit_sticker_image_ready(&gui_tx, &egui_ctx, tex_key.clone(), image);
+                });
+            }
+            Ok(None) => {}
+            Err(error) => {
+                crate::voip_log::line("VDEC", format!("native decoder rejected access unit: {error}"));
+                queue.reset();
             }
         }
     }
-
-    let decoded_counter = Arc::new(AtomicU64::new(0));
-    while !stop.load(Ordering::Relaxed) {
-        synced.store(false, Ordering::Relaxed);
-        let Some(mut child) = spawn_ffmpeg_h264_child() else {
-            return;
-        };
-        crate::voip_log::line("VDEC", "ffmpeg decoder started");
-        let Some(mut stdin) = child.stdin.take() else {
-            let _ = child.kill();
-            return;
-        };
-        let Some(mut stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            return;
-        };
-        if let Some(mut stderr) = child.stderr.take() {
-            thread::spawn(move || {
-                let mut buf = [0u8; 512];
-                let mut lines = 0u32;
-                while let Ok(n) = stderr.read(&mut buf) {
-                    if n == 0 {
-                        break;
-                    }
-                    lines += 1;
-                    if lines <= 20 {
-                        crate::voip_log::line(
-                            "VDEC",
-                            format!("ffmpeg: {}", String::from_utf8_lossy(&buf[..n]).trim()),
-                        );
-                    }
-                }
-            });
-        }
-
-        let stop_reader = stop.clone();
-        let gui_tx_r = gui_tx.clone();
-        let egui_ctx_r = egui_ctx.clone();
-        let tex_key_r = tex_key.clone();
-        let dec_cnt_r = decoded_counter.clone();
-        let reader_handle = thread::spawn(move || {
-            let mut raw_frame = vec![0u8; FRAME_BYTES];
-            while !stop_reader.load(Ordering::Relaxed) {
-                if stdout.read_exact(&mut raw_frame).is_ok() {
-                    let total_dec = dec_cnt_r.fetch_add(1, Ordering::Relaxed) + 1;
-                    if total_dec == 1 || total_dec % 100 == 0 {
-                        crate::voip_log::line("VDEC", format!("decoded frame #{total_dec}"));
-                    }
-                    let (cw, ch, cropped) = trim_black_borders(&raw_frame, VID_W, VID_H);
-                    let color_img =
-                        eframe::egui::ColorImage::from_rgba_unmultiplied([cw, ch], &cropped);
-                    emit_sticker_image_ready(
-                        &gui_tx_r,
-                        &egui_ctx_r,
-                        tex_key_r.clone(),
-                        color_img,
-                    );
-                } else {
-                    break;
-                }
-            }
-        });
-
-        let mut fed = 0u64;
-        let mut dropped = 0u64;
-        let mut last_seen_dec = decoded_counter.load(Ordering::Relaxed);
-        let mut fed_without_decode = 0u64;
-        let mut restart_decoder = false;
-
-        while !stop.load(Ordering::Relaxed) {
-            match h264_rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(nal) => {
-                    if !synced.load(Ordering::Relaxed) {
-                        if au_is_sync_point(&nal) {
-                            synced.store(true, Ordering::Relaxed);
-                            last_seen_dec = decoded_counter.load(Ordering::Relaxed);
-                            fed_without_decode = 0;
-                            crate::voip_log::line(
-                                "VDEC",
-                                format!(
-                                    "first SPS/IDR access unit after {dropped} undecodable ones ({} bytes)",
-                                    nal.len()
-                                ),
-                            );
-                        } else {
-                            dropped += 1;
-                            if dropped == 1 || dropped % 100 == 0 {
-                                crate::voip_log::line(
-                                    "VDEC",
-                                    format!(
-                                        "waiting for SPS/IDR, dropped {dropped} P access units"
-                                    ),
-                                );
-                            }
-                            continue;
-                        }
-                    }
-
-                    let cur_dec = decoded_counter.load(Ordering::Relaxed);
-                    if cur_dec > last_seen_dec {
-                        last_seen_dec = cur_dec;
-                        fed_without_decode = 0;
-                    } else {
-                        fed_without_decode += 1;
-                        if fed_without_decode >= 22 {
-                            crate::voip_log::line(
-                                "VDEC",
-                                format!("decoder stalled ({fed_without_decode} AUs with 0 output frames), requesting PLI & restarting ffmpeg"),
-                            );
-                            synced.store(false, Ordering::Relaxed);
-                            restart_decoder = true;
-                            break;
-                        }
-                    }
-
-                    let norm_nal = normalize_annexb_au_4byte(&nal);
-                    // Write the normalized access unit followed by an AUD delimiter so ffmpeg's
-                    // H.264 parser knows the access unit is complete and emits the frame immediately.
-                    if stdin.write_all(&norm_nal).is_err() || stdin.write_all(H264_AUD).is_err() {
-                        crate::voip_log::line(
-                            "VDEC",
-                            format!("ffmpeg stdin closed after {fed} access units"),
-                        );
-                        restart_decoder = true;
-                        break;
-                    }
-                    let _ = stdin.flush();
-                    fed += 1;
-                    if fed == 1 || fed % 100 == 0 {
-                        crate::voip_log::line("VDEC", format!("fed {fed} access units to ffmpeg"));
-                    }
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    restart_decoder = false;
-                    break;
-                }
-            }
-        }
-
-        drop(stdin);
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = reader_handle.join();
-        if !restart_decoder || stop.load(Ordering::Relaxed) {
-            break;
-        }
-    }
-    crate::voip_log::line(
-        "VDEC",
-        format!(
-            "decoder stop, {} frames decoded",
-            decoded_counter.load(Ordering::Relaxed)
-        ),
-    );
+    queue.reset();
 }
 
 /// Play a pleasant, zero-latency Zalo-style two-tone notification chime (`E5` -> `B5`) via a warm background thread.
