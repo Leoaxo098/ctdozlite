@@ -286,11 +286,97 @@ fn validated_desktop_archive_merges_conversations_and_messages() {
     let mut store = zalo_rust::store::MessageStore::open(":memory:").unwrap();
     let count = import_tar_records(std::io::Cursor::new(&tar), &mut store, "self-1").unwrap();
     assert_eq!(count, 1);
-    assert_eq!(store.messages_for("thread-1", 10).unwrap()[0].text, "hello");
+    let imported = store.messages_for("thread-1", 10).unwrap().remove(0);
+    assert_eq!(imported.text, "hello");
+    let metadata: serde_json::Value = serde_json::from_str(&imported.raw_json).unwrap();
+    assert_eq!(metadata["backup_wire"]["msgId"], "message-1");
+    assert_eq!(metadata["backup_wire"]["msgType"], 1);
+    assert_eq!(metadata["backup_wire"]["serverTime"], 1700000000000_i64);
+    assert!(metadata.get("backup_original_msg_id").is_none());
+    let mut threads = Vec::new();
+    store.hydrate_threads(&mut threads, 10).unwrap();
+    assert_eq!(threads[0].messages[0].wire_ref.fields["msgType"], 1);
     assert_eq!(
         import_tar_records(std::io::Cursor::new(&tar), &mut store, "self-1").unwrap(),
         0
     );
+}
+
+#[test]
+fn both_imports_reject_changed_archive_bytes() {
+    use std::io::{self, Cursor, Read, Seek, SeekFrom};
+    use std::sync::atomic::AtomicBool;
+
+    struct ReplacedOnRewind {
+        current: Cursor<Vec<u8>>,
+        replacement: Option<Vec<u8>>,
+    }
+
+    impl Read for ReplacedOnRewind {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.current.read(buffer)
+        }
+    }
+
+    impl Seek for ReplacedOnRewind {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            if position == SeekFrom::Start(0)
+                && self.current.position() == self.current.get_ref().len() as u64
+            {
+                if let Some(replacement) = self.replacement.take() {
+                    self.current = Cursor::new(replacement);
+                }
+            }
+            self.current.seek(position)
+        }
+    }
+
+    let make_archive = |text: &str| {
+        let record = serde_json::json!({"msgId":"m1","toUid":"202","fromUid":"0","serverTime":1,"msgType":1,"message":text});
+        archive(&[
+            ("303/303_zthread.zdb", b"{\"userId\":\"202\"}\n"),
+            ("303/303_zmessage.zdb", record.to_string().as_bytes()),
+        ])
+    };
+    let uin = "0123456789abcdef0123456789abcdef";
+    let encrypt = |mut plain: Vec<u8>| {
+        let length = plain.len();
+        plain.resize(length + 16, 0);
+        cbc::Encryptor::<Aes256>::new_from_slices(
+            &Sha256::digest(uin),
+            format!("zie{}", &uin[..13]).as_bytes(),
+        )
+        .unwrap()
+        .encrypt_padded_mut::<Pkcs7>(&mut plain, length)
+        .unwrap();
+        plain
+    };
+    let stage = tempfile::tempdir().unwrap();
+    for encrypted in [false, true] {
+        let current = make_archive("first");
+        let replacement = make_archive("other");
+        let encode = |archive| if encrypted { encrypt(archive) } else { archive };
+        let input = ReplacedOnRewind {
+            current: Cursor::new(encode(current)),
+            replacement: Some(encode(replacement)),
+        };
+        let mut store = zalo_rust::store::MessageStore::open(":memory:").unwrap();
+        let result = if encrypted {
+            zalo_rust::backup::import_encrypted_backup(
+                input,
+                uin,
+                "303",
+                &mut store,
+                stage.path(),
+                &AtomicBool::new(false),
+            )
+        } else {
+            zalo_rust::backup::import_tar_records(input, &mut store, "303")
+        };
+        assert!(result.is_err());
+        assert!(store.messages_for("202", 1).unwrap().is_empty());
+        assert!(!store.profile_is_bound().unwrap());
+    }
 }
 
 #[test]
@@ -494,6 +580,153 @@ fn archive_import_stores_matched_jxl_with_its_message() {
         )
         .unwrap();
     assert_eq!(saved, bytes);
+}
+
+#[test]
+fn oversized_photo_keeps_original_and_stores_a_bounded_preview() {
+    use std::io::Read;
+
+    let original_size = 64 * 1024 * 1024 + 1;
+    let original_url = "https://example.test/original";
+    let preview_url = "https://example.test/preview";
+    let record = serde_json::json!({"msgId":"m1","cliMsgId":"101","toUid":"202","fromUid":"0","serverTime":1,"msgType":2,"message":{"oriUrl":original_url,"thumbUrl":preview_url}}).to_string();
+    let original_path = format!(
+        "303/101_303_202_{}.jpg",
+        zalo_rust::crypto::md5_hex(original_url)
+    );
+    let preview_path = format!(
+        "303/101_303_202_{}.jxl",
+        zalo_rust::crypto::md5_hex(preview_url)
+    );
+    let preview = include_bytes!("fixtures/3x3_srgb_lossy.jxl");
+    let mut builder = tar::Builder::new(tempfile::tempfile().unwrap());
+    for (name, bytes) in [
+        ("303/303_zthread.zdb", b"{\"userId\":\"202\"}\n".as_slice()),
+        ("303/303_zmessage.zdb", record.as_bytes()),
+        (preview_path.as_str(), preview.as_slice()),
+    ] {
+        let mut header = tar::Header::new_ustar();
+        header.set_size(bytes.len() as u64);
+        builder.append_data(&mut header, name, bytes).unwrap();
+    }
+    let mut header = tar::Header::new_ustar();
+    header.set_size(original_size);
+    builder
+        .append_data(
+            &mut header,
+            original_path,
+            std::io::repeat(0xa5).take(original_size),
+        )
+        .unwrap();
+
+    let mut store = zalo_rust::store::MessageStore::open(":memory:").unwrap();
+    let report = zalo_rust::backup::import_tar_records_report(
+        builder.into_inner().unwrap(),
+        &mut store,
+        "303",
+    )
+    .unwrap();
+    assert_eq!(report.media_added, 1);
+    let (extension, preview_bytes): (String, Vec<u8>) = store
+        .conn
+        .query_row(
+            "SELECT extension, preview_data FROM backup_media WHERE msg_id='m1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(extension, "jpg");
+    assert_eq!(preview_bytes, preview);
+    assert_eq!(
+        zalo_rust::backup::copy_backup_media(&store, "m1", std::io::sink()).unwrap(),
+        original_size
+    );
+}
+
+#[test]
+fn shared_asset_copies_count_toward_projected_storage_budget() {
+    use std::fmt::Write;
+
+    let url = "https://example.test/image";
+    let path = format!("303/101_303_202_{}.jpg", zalo_rust::crypto::md5_hex(url));
+    let mut messages = String::new();
+    for id in 0..2561 {
+        writeln!(messages, "{{\"msgId\":\"m{id}\",\"cliMsgId\":\"101\",\"toUid\":\"202\",\"fromUid\":\"0\",\"serverTime\":1,\"msgType\":2,\"message\":{{\"oriUrl\":\"{url}\"}}}}").unwrap();
+    }
+    let asset = vec![0u8; 8 * 1024 * 1024];
+    let tar = archive(&[
+        ("303/303_zthread.zdb", b"{\"userId\":\"202\"}\n"),
+        ("303/303_zmessage.zdb", messages.as_bytes()),
+        (&path, &asset),
+    ]);
+    let mut store = zalo_rust::store::MessageStore::open(":memory:").unwrap();
+    // Abort immediately if a regression tries to write the oversized projection.
+    store.conn.execute_batch("CREATE TRIGGER stop_backup_media_write BEFORE INSERT ON backup_media BEGIN SELECT RAISE(ABORT, 'unexpected blob write'); END;").unwrap();
+    let error =
+        zalo_rust::backup::import_tar_records_report(std::io::Cursor::new(tar), &mut store, "303")
+            .unwrap_err();
+    assert_eq!(error.to_string(), "Tệp phương tiện vượt giới hạn lưu trữ");
+    assert!(store.messages_for("202", 1).unwrap().is_empty());
+}
+
+#[test]
+fn archive_import_preserves_existing_message_state_when_recovering_media() {
+    use std::fmt::Write;
+    use zalo_rust::store::{MessageStore, StoredMessage};
+
+    let url = "https://example.test/image";
+    let path = format!("303/101_303_202_{}.jpg", zalo_rust::crypto::md5_hex(url));
+    let states = [
+        (
+            "live",
+            "live text",
+            "chat.photo",
+            r#"{"link_title":"live title"}"#,
+        ),
+        (
+            "expired",
+            zalo_rust::chat::VANISH_EXPIRED_TEXT,
+            "chat.text",
+            "",
+        ),
+        ("recalled", "[Tin nhắn đã thu hồi]", "chat.undo", "{}"),
+    ];
+    let mut messages = String::new();
+    let mut store = MessageStore::open(":memory:").unwrap();
+    store.ensure_profile_owner("303").unwrap();
+    for (id, text, msg_type, metadata) in states {
+        store
+            .upsert_message(&StoredMessage {
+                msg_id: id.into(),
+                thread_id: "202".into(),
+                sender_id: "303".into(),
+                sender_name: "Me".into(),
+                text: text.into(),
+                msg_type: msg_type.into(),
+                ts: 1,
+                is_outgoing: true,
+                raw_json: metadata.into(),
+            })
+            .unwrap();
+        writeln!(messages, "{{\"msgId\":\"{id}\",\"cliMsgId\":\"101\",\"toUid\":\"202\",\"fromUid\":\"0\",\"serverTime\":1,\"msgType\":2,\"message\":{{\"oriUrl\":\"{url}\"}}}}").unwrap();
+    }
+    let tar = archive(&[
+        ("303/303_zthread.zdb", b"{\"userId\":\"202\"}\n"),
+        ("303/303_zmessage.zdb", messages.as_bytes()),
+        (&path, b"image"),
+    ]);
+    let report =
+        zalo_rust::backup::import_tar_records_report(std::io::Cursor::new(tar), &mut store, "303")
+            .unwrap();
+    assert_eq!(report.messages_added, 0);
+    assert_eq!(report.media_added, 1);
+    assert!(zalo_rust::backup::copy_backup_media(&store, "live", std::io::sink()).is_ok());
+    let rows = store.messages_for("202", 3).unwrap();
+    let live = rows.iter().find(|row| row.msg_id == "live").unwrap();
+    let metadata: serde_json::Value = serde_json::from_str(&live.raw_json).unwrap();
+    assert_eq!(live.text, "live text");
+    assert_eq!(metadata["link_title"], "live title");
+    assert_eq!(metadata["backup_wire"]["msgId"], "live");
 }
 
 #[test]
@@ -737,6 +970,8 @@ fn cancellation_after_message_writes_rolls_back_everything() {
     );
     assert!(result.is_err());
     assert!(store.all_threads().unwrap().is_empty());
+    assert!(store.messages_for("202", 1).unwrap().is_empty());
+    assert!(!store.profile_is_bound().unwrap());
 }
 
 #[test]

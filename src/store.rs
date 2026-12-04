@@ -179,6 +179,8 @@ pub struct StoredThread {
 pub const VANISH_TOMBSTONE_JSON: &str = r#"{"vanished":true}"#;
 
 
+const SCHEMA_VERSION: i64 = 6;
+
 pub struct MessageStore {
     pub conn: Connection,
     pub(crate) backup_account: Option<String>,
@@ -195,6 +197,16 @@ pub fn db_path_for_account(uin: &str) -> String {
     }
 }
 
+pub(crate) fn restored_message_id(thread_id: &str, original_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update((thread_id.len() as u64).to_be_bytes());
+    hasher.update(thread_id.as_bytes());
+    hasher.update(original_id.as_bytes());
+    format!("backup:{:x}", hasher.finalize())
+}
+
 impl MessageStore {
     /// Messages per thread loaded at startup / on refresh. The list only needs the newest one
     /// for ordering and preview; opening a thread reads deeper (`LoadGroupHistory`).
@@ -209,6 +221,8 @@ impl MessageStore {
         } else {
             Connection::open(path)?
         };
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        Self::supported_schema_version(&conn)?;
         Self::configure_connection(&conn);
         Ok(Self {
             conn,
@@ -224,24 +238,32 @@ impl MessageStore {
     fn configure_connection(conn: &Connection) {
         // Best effort: switching the journal needs a lock another writer may hold, and
         // the mode is persistent, so a later open applies it. `:memory:` stays "memory".
-        let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
         let _ = conn.execute_batch(
             "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;",
         );
     }
 
-     /// Open SQLite database at `path` and initialize table schemas and indices if absent.
-     pub fn open(path: &str) -> Result<Self> {
-        let conn = if path == ":memory:" {
-            Connection::open_in_memory()?
-        } else {
-            Connection::open(path)?
-        };
-        Self::configure_connection(&conn);
-        let user_ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if user_ver > 5 {
+    /// Open SQLite database at `path` and initialize table schemas and indices if absent.
+    ///
+    /// # Errors
+    /// Returns an error if the database is unavailable or has an unsupported schema.
+    pub fn open(path: &str) -> Result<Self> {
+        let store = Self::open_no_migrate(path)?;
+        store.ensure_schema()?;
+        Ok(store)
+    }
+
+    fn supported_schema_version(conn: &Connection) -> Result<i64> {
+        let version = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version > SCHEMA_VERSION {
             anyhow::bail!("Phiên bản dữ liệu mới hơn ứng dụng");
         }
+        Ok(version)
+    }
+
+    pub(crate) fn ensure_schema(&self) -> Result<()> {
+        let conn = &self.conn;
+        let user_ver = Self::supported_schema_version(conn)?;
 
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS messages (
@@ -273,25 +295,22 @@ impl MessageStore {
             );",
         )?;
         // Migration: vanish columns / side table on DBs created before vanish slice.
-        Self::ensure_vanish_schema(&conn)?;
+        Self::ensure_vanish_schema(conn)?;
         // Group workspace tables (notes + keyword watch): safe re-run on old DBs.
-        Self::ensure_group_workspace_schema(&conn)?;
+        Self::ensure_group_workspace_schema(conn)?;
         // Saved items (WaveA2) → draft/reminder (WaveA1) → edit history (WaveA3).
-        Self::ensure_saved_schema(&conn)?;
+        Self::ensure_saved_schema(conn)?;
         // Nháp theo hội thoại + nhắc tin (WaveA1): bảng drafts, message_reminders.
-        Self::ensure_draft_reminder_schema(&conn)?;
+        Self::ensure_draft_reminder_schema(conn)?;
         // Lịch sử bản cũ của tin đã sửa (WaveA3): bảng message_edits.
-        Self::ensure_edit_history_schema(&conn)?;
+        Self::ensure_edit_history_schema(conn)?;
         // Per-thread mini script workspace: bảng thread_scripts + thread_data + logs.
-        Self::ensure_script_schema(&conn)?;
-        if user_ver < 5 {
-            Self::migrate_backup_schema(&conn)?;
+        Self::ensure_script_schema(conn)?;
+        if user_ver < SCHEMA_VERSION {
+            Self::migrate_backup_schema(conn)?;
         }
 
-        Ok(Self {
-            conn,
-            backup_account: None,
-        })
+        Ok(())
     }
 
     pub(crate) fn open_for_backup_account(uin: &str) -> Result<Self> {
@@ -306,10 +325,7 @@ impl MessageStore {
     fn migrate_backup_schema(conn: &Connection) -> Result<()> {
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let migration = (|| -> Result<()> {
-            let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            if version > 5 {
-                anyhow::bail!("Phiên bản dữ liệu mới hơn ứng dụng");
-            }
+            let version = Self::supported_schema_version(conn)?;
             if version < 1 {
                 conn.execute_batch("DELETE FROM messages WHERE text = 'sendBubbleMessage';")?;
             }
@@ -331,9 +347,27 @@ impl MessageStore {
                     CREATE TABLE IF NOT EXISTS profile_owner (
                         id INTEGER PRIMARY KEY CHECK(id=1),
                         account_id TEXT NOT NULL
-                    );
-                    PRAGMA user_version = 5;",
+                    );",
                 )?;
+            }
+            if version < 6 {
+                conn.execute_batch(
+                    r#"ALTER TABLE backup_media ADD COLUMN preview_data BLOB;
+                     CREATE TRIGGER clear_inactive_backup_media
+                     AFTER UPDATE OF raw_json ON messages
+                     WHEN NEW.raw_json = '{"vanished":true}'
+                       OR (NEW.is_outgoing = 1 AND TRIM(NEW.text) = '[Tin nhắn đã thu hồi]')
+                     BEGIN
+                         DELETE FROM backup_media WHERE msg_id = NEW.msg_id;
+                     END;"#,
+                )?;
+                conn.execute(
+                    "DELETE FROM backup_media WHERE msg_id IN
+                         (SELECT msg_id FROM messages WHERE raw_json = ?1
+                             OR (is_outgoing = 1 AND TRIM(text) = '[Tin nhắn đã thu hồi]'))",
+                    [VANISH_TOMBSTONE_JSON],
+                )?;
+                conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             Ok(())
         })();
@@ -1580,7 +1614,7 @@ impl MessageStore {
                 || msg.msg_type == "undo");
         if rows == 0 {
             if is_tombstone {
-                let _ = self.conn.execute(
+                self.conn.execute(
                     "UPDATE messages SET raw_json = ?1, msg_type = ?2, text = ?4 WHERE msg_id = ?3 AND thread_id = ?5",
                     params![
                         VANISH_TOMBSTONE_JSON,
@@ -1589,7 +1623,7 @@ impl MessageStore {
                         msg.text,
                         msg.thread_id,
                     ],
-                );
+                )?;
             } else if is_incoming_undo {
                 let _ = self.conn.execute(
                     "UPDATE messages
@@ -1617,7 +1651,14 @@ impl MessageStore {
             } else if !msg.raw_json.is_empty() {
                 let _ = self.conn.execute(
                     "UPDATE messages
-                     SET raw_json = ?1,
+                     SET raw_json = CASE
+                             WHEN json_valid(raw_json) AND json_valid(?1) THEN
+                                 CASE WHEN json_type(raw_json, '$.backup_wire') = 'object'
+                                            AND json_type(?1) = 'object'
+                                      THEN json_set(?1, '$.backup_wire', json_extract(raw_json, '$.backup_wire'))
+                                      ELSE ?1 END
+                             ELSE ?1
+                         END,
                          msg_type = ?2,
                          text = CASE
                              WHEN TRIM(?4) LIKE '[Đã thu hồi]%' THEN
@@ -1658,33 +1699,42 @@ impl MessageStore {
         Ok(rows > 0)
     }
 
-    /// Delete a message from local SQLite store when user selects "Xóa chỉ ở phía tôi".
+    /// Delete a message from local SQLite when the user chooses to delete it for themselves.
+    ///
+    /// # Errors
+    /// Returns an error if SQLite cannot perform the deletion.
     pub fn delete_message(&mut self, thread_id: &str, msg_id: &str, ts: i64) -> Result<()> {
-        if !msg_id.is_empty() {
-            let _ = self
-                .conn
-                .execute("DELETE FROM messages WHERE msg_id = ?1", params![msg_id]);
+        if thread_id.is_empty() {
+            return Ok(());
         }
-        if ts > 0 && !thread_id.is_empty() {
-            let _ = self.conn.execute(
+        if !msg_id.trim().is_empty() {
+            // A pending action can name the original ID while SQLite stores its restored alias.
+            self.conn.execute(
+                "DELETE FROM messages WHERE thread_id = ?1 AND msg_id IN (?2, ?3)",
+                params![thread_id, msg_id, restored_message_id(thread_id, msg_id)],
+            )?;
+        } else if ts > 0 {
+            self.conn.execute(
                 "DELETE FROM messages WHERE thread_id = ?1 AND ts = ?2",
                 params![thread_id, ts],
-            );
+            )?;
         }
         Ok(())
     }
 
     pub fn mark_outgoing_recalled(&mut self, thread_id: &str, msg_id: &str, ts: i64) -> Result<()> {
         if !msg_id.is_empty() {
-            let _ = self.conn.execute(
-                "UPDATE messages SET text = '[Tin nhắn đã thu hồi]', msg_type = 'chat.undo', raw_json = '{}' WHERE msg_id = ?1",
-                params![msg_id],
-            );
+            self.conn.execute(
+                "UPDATE messages SET text = '[Tin nhắn đã thu hồi]', msg_type = 'chat.undo', raw_json = '{}'
+                 WHERE thread_id = ?1 AND msg_id IN (?2, ?3) AND is_outgoing = 1",
+                params![thread_id, msg_id, restored_message_id(thread_id, msg_id)],
+            )?;
         } else if ts > 0 && !thread_id.is_empty() {
-            let _ = self.conn.execute(
-                "UPDATE messages SET text = '[Tin nhắn đã thu hồi]', msg_type = 'chat.undo', raw_json = '{}' WHERE thread_id = ?1 AND ts = ?2",
+            self.conn.execute(
+                "UPDATE messages SET text = '[Tin nhắn đã thu hồi]', msg_type = 'chat.undo', raw_json = '{}'
+                 WHERE thread_id = ?1 AND ts = ?2 AND is_outgoing = 1",
                 params![thread_id, ts],
-            );
+            )?;
         }
         Ok(())
     }
@@ -2197,7 +2247,11 @@ impl MessageStore {
         // (msg_id, thread_id) row in the database into a HashMap on each call. One transaction
         // around them: in autocommit every SELECT takes and drops the file lock, ~50 µs on
         // Windows, which made 62k lookups cost 3 s.
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self
+            .conn
+            .is_autocommit()
+            .then(|| self.conn.unchecked_transaction())
+            .transpose()?;
         let mut owner_of = self
             .conn
             .prepare("SELECT thread_id FROM messages WHERE msg_id = ?1")?;
@@ -2208,7 +2262,9 @@ impl MessageStore {
             loaded_count += added;
         }
         drop(owner_of);
-        tx.commit()?;
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
         crate::chat::deduplicate_threads(threads, None);
         Ok(loaded_count)
     }
@@ -2241,13 +2297,19 @@ impl MessageStore {
             merge_stored_read_point(&mut thread.unread, &st.last_read_msg_id);
         }
 
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self
+            .conn
+            .is_autocommit()
+            .then(|| self.conn.unchecked_transaction())
+            .transpose()?;
         let mut owner_of = self
             .conn
             .prepare("SELECT thread_id FROM messages WHERE msg_id = ?1")?;
         let (raw_rows, _) = self.hydrate_thread_messages(thread, limit, &mut owner_of)?;
         drop(owner_of);
-        tx.commit()?;
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
         Ok(raw_rows)
     }
 
@@ -2262,7 +2324,7 @@ impl MessageStore {
         let tid = t.id.clone();
         t.messages.retain(|m| {
             owner_of
-                .query_row(params![m.id], |r| r.get::<_, String>(0))
+                .query_row(params![m.storage_message_id()], |r| r.get::<_, String>(0))
                 .map_or(true, |owner| owner == tid)
         });
         if t.messages.len() != before && t.messages.is_empty() {
@@ -2331,7 +2393,7 @@ impl MessageStore {
                             ..Default::default()
                         };
                         if let Some(existing) = t.messages.iter_mut().find(|existing| {
-                            (!existing.id.is_empty() && existing.id == cm.id)
+                            (!cm.id.is_empty() && existing.storage_message_id() == cm.id)
                                 || (existing.text == cm.text
                                     && existing.is_outgoing == cm.is_outgoing
                                     && (existing.ts == cm.ts
@@ -2346,6 +2408,7 @@ impl MessageStore {
                             existing.link_desc = None;
                             existing.link_thumb = None;
                             existing.photo_original_url = None;
+                            existing.backup_media_ref = None;
                             existing.link_src = None;
                             existing.oa_card = None;
                             existing.media_group = None;
@@ -2544,17 +2607,20 @@ impl MessageStore {
                 };
                 if let Some(wire) = backup_wire {
                     cm.wire_ref = crate::message_model::WireMessageRef::from_raw(&wire);
+                    cm.backup_local_id = Some(cm.id.clone());
                 }
                 let has_backup_media: bool = self.conn.query_row(
                     "SELECT EXISTS(SELECT 1 FROM backup_media WHERE msg_id = ?1)",
                     [&cm.id],
                     |r| r.get(0),
                 )?;
-                if has_backup_media {
+                if has_backup_media
+                    && !(cm.is_outgoing && cm.text == "[Tin nhắn đã thu hồi]")
+                {
                     cm.backup_media_ref = Some(format!("backup-media:{}", cm.id));
                 }
                 if let Some(existing) = t.messages.iter_mut().find(|existing| {
-                    (!existing.id.is_empty() && existing.id == cm.id)
+                    (!cm.id.is_empty() && existing.storage_message_id() == cm.id)
                         || ((existing.id.is_empty() || cm.id.is_empty())
                             && existing.text == cm.text
                             && existing.is_outgoing == cm.is_outgoing
@@ -2589,7 +2655,18 @@ impl MessageStore {
                     {
                         existing.kind = cm.kind;
                     }
-                    if existing.backup_media_ref.is_none() {
+                    if !cm.id.is_empty() && existing.storage_message_id() == cm.id {
+                        if existing.wire_ref == Default::default() {
+                            existing.wire_ref = cm.wire_ref.clone();
+                        }
+                        if existing.backup_local_id.is_none() {
+                            existing.backup_local_id = cm.backup_local_id.clone();
+                        }
+                    }
+                    if existing.backup_media_ref.is_none()
+                        && !crate::chat::is_vanished_message(existing)
+                        && !(existing.is_outgoing && existing.text == "[Tin nhắn đã thu hồi]")
+                    {
                         existing.backup_media_ref = cm.backup_media_ref.clone();
                     }
                     if existing.sticker_id.is_none() && cm.sticker_id.is_some() {
@@ -2679,13 +2756,17 @@ impl MessageStore {
 impl From<&ChatMessage> for StoredMessage {
     fn from(m: &ChatMessage) -> Self {
         let mut meta = serde_json::Map::new();
-        if m.id.starts_with("backup:") && !m.wire_ref.fields.is_empty() {
+        if (m.backup_local_id.is_some() || m.id.starts_with("backup:"))
+            && !m.wire_ref.fields.is_empty()
+        {
             meta.insert(
                 "backup_wire".into(),
                 serde_json::Value::Object(m.wire_ref.fields.clone().into_iter().collect()),
             );
-            if let Some(original) = &m.wire_ref.server_id {
-                meta.insert("backup_original_msg_id".into(), original.clone());
+            if m.storage_message_id().starts_with("backup:") {
+                if let Some(original) = &m.wire_ref.server_id {
+                    meta.insert("backup_original_msg_id".into(), original.clone());
+                }
             }
         }
         let msg_type = if let Some(sid) = m.sticker_id {
@@ -2765,8 +2846,8 @@ impl From<&ChatMessage> for StoredMessage {
             serde_json::Value::Object(meta).to_string()
         };
         Self {
-            msg_id: if !m.id.is_empty() {
-                m.id.clone()
+            msg_id: if !m.storage_message_id().is_empty() {
+                m.storage_message_id().to_owned()
             } else {
                 format!("msg_{}", m.ts)
             },

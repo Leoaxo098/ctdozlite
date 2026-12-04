@@ -200,8 +200,12 @@ pub struct ChatMessage {
     pub oa_card: Option<OaRichCard>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_source: Option<Value>,
+    /// Opaque local attachment reference for restored media, usable only by local media handlers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup_media_ref: Option<String>,
+    /// Local SQLite identity of a restored row, independent of its UI identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_local_id: Option<String>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub resolved_mention_uids: std::collections::BTreeMap<String, String>,
     /// Photo album membership (`group_layout_id`); consecutive photos sharing it render as one grid.
@@ -221,6 +225,26 @@ pub struct ChatMessage {
 }
 
 impl ChatMessage {
+    pub(crate) fn storage_message_id(&self) -> &str {
+        self.backup_local_id.as_deref().unwrap_or(&self.id)
+    }
+
+    pub(crate) fn is_restored(&self) -> bool {
+        self.backup_local_id.is_some() || self.id.starts_with("backup:")
+    }
+
+    /// Return the message ID used for server actions.
+    ///
+    /// # Errors
+    /// Returns an error when a restored message has no original server ID.
+    pub fn action_message_id(&self) -> Result<String> {
+        if self.is_restored() {
+            return server_message_id(self)
+                .ok_or_else(|| anyhow::anyhow!("Thiếu mã gốc của tin nhắn sao lưu"));
+        }
+        Ok(self.id.clone())
+    }
+
     pub fn merge_message_metadata(&mut self, incoming: &Self) -> bool {
         let previous_mentions = self.resolved_mention_uids.clone();
         self.resolved_mention_uids
@@ -841,6 +865,7 @@ pub fn apply_vanish_expiry(msg: &mut ChatMessage) -> bool {
     msg.link_desc = None;
     msg.link_thumb = None;
     msg.photo_original_url = None;
+    msg.backup_media_ref = None;
     msg.link_src = None;
     msg.sticker_id = None;
     msg.sticker_cate_id = None;
@@ -1355,11 +1380,12 @@ fn wire_sender(value: Option<&Value>) -> Option<String> {
 
 fn server_message_id(message: &ChatMessage) -> Option<String> {
     let wire_server = wire_identity(message.wire_ref.server_id.as_ref());
-    let wire_client = wire_identity(message.wire_ref.client_id.as_ref());
+    let client_id = client_message_id(message);
     if message.id.starts_with("out_")
-        || message.id.starts_with("backup:")
+        || message.id.starts_with("local_")
+        || message.is_restored()
         || message.id.is_empty()
-        || wire_client.as_deref() == Some(message.id.as_str())
+        || client_id.as_deref() == Some(message.id.as_str())
     {
         wire_server
     } else {
@@ -1421,6 +1447,15 @@ impl MessageIdentityIndex {
     }
 
     fn find(&self, messages: &[ChatMessage], incoming: &ChatMessage) -> Option<usize> {
+        self.find_in_thread(messages, incoming, true)
+    }
+
+    fn find_in_thread(
+        &self,
+        messages: &[ChatMessage],
+        incoming: &ChatMessage,
+        same_thread: bool,
+    ) -> Option<usize> {
         for key in Self::keys(incoming) {
             let Some(rows) = self.rows.get(&key).filter(|rows| !rows.is_empty()) else {
                 continue;
@@ -1432,6 +1467,18 @@ impl MessageIdentityIndex {
             let index = *rows.iter().next()?;
             let existing = &messages[index];
             if existing.is_outgoing != incoming.is_outgoing {
+                return None;
+            }
+            let involves_backup = existing.is_restored() || incoming.is_restored();
+            if involves_backup
+                && matches!(
+                    (
+                        wire_identity(existing.wire_ref.server_id.as_ref()),
+                        wire_identity(incoming.wire_ref.server_id.as_ref())
+                    ),
+                    (Some(a), Some(b)) if a != b
+                )
+            {
                 return None;
             }
             if let (Some(a), Some(b)) = (
@@ -1459,13 +1506,33 @@ impl MessageIdentityIndex {
                 }
                 return Some(index);
             }
+            let existing_server = server_message_id(existing);
+            let incoming_server = server_message_id(incoming);
+            if involves_backup {
+                if matches!((&existing_server, &incoming_server), (Some(a), Some(b)) if a != b) {
+                    return None;
+                }
+                let sender_a = wire_sender(existing.wire_ref.sender.as_ref())
+                    .unwrap_or_else(|| existing.sender.clone());
+                let sender_b = wire_sender(incoming.wire_ref.sender.as_ref())
+                    .unwrap_or_else(|| incoming.sender.clone());
+                let matching_senders = !sender_a.is_empty()
+                    && !sender_b.is_empty()
+                    && (sender_a == sender_b
+                        || (existing.is_outgoing && (sender_a == "0" || sender_b == "0")));
+                if same_thread
+                    && matching_senders
+                    && (existing_server.is_none() || incoming_server.is_none())
+                {
+                    return Some(index);
+                }
+                return None;
+            }
             if is_recall {
                 return Some(index);
             }
             // Client-only packets can replay before a server ID is known. A client
             // reference never collapses two distinct pending or server messages.
-            let existing_server = server_message_id(existing);
-            let incoming_server = server_message_id(incoming);
             let existing_local = existing.id.starts_with("out_") && existing_server.is_none();
             let incoming_local = incoming.id.starts_with("out_") && incoming_server.is_none();
             let client_only_replay = existing_server.is_none()
@@ -1516,6 +1583,7 @@ pub(crate) fn apply_recall_merge(existing: &mut ChatMessage, incoming_text: &str
         existing.link_url = None;
         existing.link_thumb = None;
         existing.photo_original_url = None;
+        existing.backup_media_ref = None;
         existing.link_title = None;
         existing.link_desc = None;
         existing.link_src = None;
@@ -1617,6 +1685,7 @@ pub fn merge_thread_into(
     incoming: Thread,
     incoming_id_is_authoritative: bool,
 ) {
+    let same_thread = !target.id.is_empty() && target.id == incoming.id;
     if incoming.presentation.posting_restricted.is_some() {
         target.presentation.posting_restricted = incoming.presentation.posting_restricted;
     }
@@ -1658,17 +1727,18 @@ pub fn merge_thread_into(
         if msg.text == "sendBubbleMessage" {
             continue;
         }
-        let found = identities.find(&target.messages, &msg);
+        let found = identities.find_in_thread(&target.messages, &msg, same_thread);
         if let Some(idx) = found {
             let existing_msg = &mut target.messages[idx];
             identities.remove(existing_msg, idx);
             existing_msg.merge_reaction_metadata(&msg);
             merge_delivery_state(&mut existing_msg.delivery, msg.delivery);
             merge_reply_metadata(existing_msg, &msg);
-            if msg.id.starts_with("backup:") {
-                existing_msg.id = msg.id.clone();
+            if msg.is_restored() && !existing_msg.is_restored() {
+                existing_msg.backup_local_id = Some(msg.storage_message_id().to_owned());
             }
-            if existing_msg.id.starts_with("out_")
+            if !msg.is_restored()
+                && existing_msg.id.starts_with("out_")
                 && !msg.id.is_empty()
                 && !msg.id.starts_with("out_")
             {
@@ -1686,7 +1756,10 @@ pub fn merge_thread_into(
                 existing_msg.sticker_cate_id = msg.sticker_cate_id;
                 existing_msg.sticker_type = msg.sticker_type;
             }
-            if existing_msg.backup_media_ref.is_none() {
+            if existing_msg.backup_media_ref.is_none()
+                && !is_vanished_message(existing_msg)
+                && !(existing_msg.is_outgoing && existing_msg.text == "[Tin nhắn đã thu hồi]")
+            {
                 existing_msg.backup_media_ref = msg.backup_media_ref.clone();
             }
             if existing_msg.link_url.is_none() && msg.link_url.is_some() {
@@ -6436,13 +6509,6 @@ fn reaction_target_ids(msg: &ChatMessage, now: u64) -> (Value, u64) {
     (g_msg_id, c_msg_id)
 }
 
-fn action_message_id(message: &ChatMessage) -> anyhow::Result<String> {
-    if message.id.starts_with("backup:") {
-        return server_message_id(message)
-            .ok_or_else(|| anyhow::anyhow!("Thiếu mã gốc của tin nhắn sao lưu"));
-    }
-    Ok(message.id.clone())
-}
 /// Send a message reaction (`sendReactionMessage` in `compact-app-pc.b7bec208c4c8f73e09f8.js:14317097`, cmd `12410` / `12411`).
 pub async fn send_reaction(
     s: &Session,
@@ -6460,8 +6526,8 @@ pub async fn send_reaction(
         .unwrap_or(0);
 
     let (r_icon, r_type) = reaction_code_and_type(reaction);
-    if msg.id.starts_with("backup:") {
-        action_message_id(msg)?;
+    if msg.is_restored() {
+        msg.action_message_id()?;
     }
     let (g_msg_id_val, c_msg_id) = reaction_target_ids(msg, now);
 
@@ -6532,7 +6598,7 @@ pub async fn delete_message_for_me(
         .as_ref()
         .map(|l| l.uin.clone())
         .unwrap_or_else(|| "0".into());
-    let backup_sender = if msg.id.starts_with("backup:") {
+    let backup_sender = if msg.is_restored() {
         wire_sender(msg.wire_ref.sender.as_ref())
     } else {
         None
@@ -6544,8 +6610,9 @@ pub async fn delete_message_for_me(
     } else {
         backup_sender.as_deref().unwrap_or(&msg.sender)
     };
-    let cli_id = if msg.id.starts_with("backup:") && client_message_id(msg).is_some() {
-        client_message_id(msg).unwrap()
+    let backup_client_id = msg.is_restored().then(|| client_message_id(msg)).flatten();
+    let cli_id = if let Some(id) = backup_client_id {
+        id
     } else if msg.ts > 0 {
         msg.ts.to_string()
     } else {
@@ -6554,7 +6621,7 @@ pub async fn delete_message_for_me(
 
     let msgs_arr = json!([{
         "cliMsgId": cli_id,
-        "globalMsgId": action_message_id(msg)?,
+        "globalMsgId": msg.action_message_id()?,
         "ownerId": owner_id,
         "destId": to_id
     }]);
@@ -6608,14 +6675,13 @@ pub(crate) fn build_recall_payload(
     client_id: u64,
     imei: &str,
 ) -> Result<Value> {
-    let action_id = action_message_id(msg)?;
+    let action_id = msg.action_message_id()?;
     let msg_id = action_id.trim();
     if msg_id.is_empty() || msg_id.starts_with("out_") || msg_id.starts_with("local_") {
         anyhow::bail!("tin nhắn chưa có mã máy chủ");
     }
     let backup_client_id = msg
-        .id
-        .starts_with("backup:")
+        .is_restored()
         .then(|| client_message_id(msg))
         .flatten();
     let cli_id = if let Some(id) = backup_client_id {
@@ -12656,83 +12722,4 @@ pub async fn leave_group(s: &Session, grid: &str, silent: bool) -> Result<Value>
         }
     }
     Ok(resp)
-}
-
-#[cfg(test)]
-mod backup_identity_tests {
-    use super::*;
-    #[test]
-    fn recovered_local_id_uses_original_id_for_actions_and_live_merge() {
-        let wire = crate::message_model::WireMessageRef::from_raw(
-            &serde_json::json!({"msgId":"12345","cliMsgId":"67890","fromUid":"42"}),
-        );
-        let recovered = ChatMessage {
-            id: "backup:synthetic".into(),
-            wire_ref: wire,
-            sender: "42".into(),
-            text: "test".into(),
-            ts: 1,
-            ..Default::default()
-        };
-        assert_eq!(action_message_id(&recovered).unwrap(), "12345");
-        let mut existing = Thread {
-            id: "thread".into(),
-            messages: vec![recovered],
-            ..Default::default()
-        };
-        let live = ChatMessage {
-            id: "12345".into(),
-            sender: "42".into(),
-            text: "test".into(),
-            ts: 1,
-            ..Default::default()
-        };
-        merge_thread_into(
-            &mut existing,
-            Thread {
-                id: "thread".into(),
-                messages: vec![live],
-                ..Default::default()
-            },
-            false,
-        );
-        assert_eq!(existing.messages.len(), 1);
-        assert_eq!(existing.messages[0].id, "backup:synthetic");
-        let wire = crate::message_model::WireMessageRef::from_raw(
-            &serde_json::json!({"msgId":"12345","cliMsgId":"67890","fromUid":"0"}),
-        );
-        let backup = ChatMessage {
-            id: "backup:synthetic".into(),
-            wire_ref: wire,
-            is_outgoing: true,
-            ts: 1,
-            ..Default::default()
-        };
-        let live_wire = crate::message_model::WireMessageRef::from_raw(
-            &serde_json::json!({"msgId":"12345","cliMsgId":"67890","fromUid":"42"}),
-        );
-        let live = ChatMessage {
-            id: "12345".into(),
-            wire_ref: live_wire,
-            is_outgoing: true,
-            ts: 1,
-            ..Default::default()
-        };
-        let mut existing = Thread {
-            id: "thread".into(),
-            messages: vec![live],
-            ..Default::default()
-        };
-        merge_thread_into(
-            &mut existing,
-            Thread {
-                id: "thread".into(),
-                messages: vec![backup],
-                ..Default::default()
-            },
-            false,
-        );
-        assert_eq!(existing.messages.len(), 1);
-        assert_eq!(existing.messages[0].id, "backup:synthetic");
-    }
 }

@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use zalo_rust::api_mcp::{handle_mcp_request, handle_rest_request, run_local_http_server};
+use zalo_rust::api_mcp::{
+    handle_mcp_request, handle_mcp_request_bound, handle_rest_request, run_local_http_server,
+};
 use zalo_rust::session::{LoginInfo, Session};
 use zalo_rust::store::{self, MessageStore, StoredMessage, StoredThread};
 
@@ -270,4 +272,79 @@ async fn dynamic_rest_and_mcp_track_account_switches_and_logout_isolation() {
     assert_eq!(code, 200);
     assert_eq!(body["scheduled"]["text"], "scheduled for acc_1");
     assert!(explicit_db.exists());
+}
+
+#[tokio::test]
+async fn configured_profile_gate_only_applies_to_database_operations() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.db");
+    let db = path.to_str().unwrap();
+    let mut history = MessageStore::open(db).unwrap();
+    history.ensure_profile_owner("owner-1").unwrap();
+    history
+        .upsert_thread(&StoredThread {
+            thread_id: "thread-1".into(),
+            name: "Owner thread".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    drop(history);
+    let session = Arc::new(Mutex::new(Session::new(false, false, false).unwrap()));
+    let send_args = json!({"to_id": "thread-1", "text": "test message"});
+    let (status, response) = handle_rest_request(
+        &session,
+        "POST",
+        "/api/v1/messages/send",
+        &send_args.to_string(),
+        db,
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(response["error"], "chưa đăng nhập");
+
+    let send = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": "zalo_send_message", "arguments": send_args }
+    });
+    let response = handle_mcp_request(&session, &send, db).await.unwrap();
+    assert_eq!(response["result"]["isError"], true);
+
+    for path in [
+        "/api/v1/status",
+        "/api/v1/threads",
+        "/api/v1/threads/thread-1/messages",
+        "/api/v1/search?q=test",
+        "/api/v1/scheduled",
+        "/api/v1/export",
+    ] {
+        let (status, _) = handle_rest_request(&session, "GET", path, "", db).await;
+        assert_eq!(status, 403, "{path}");
+    }
+
+    let read = json!({
+        "jsonrpc": "2.0", "id": 2, "method": "resources/read",
+        "params": { "uri": "zalo://threads" }
+    });
+    let response = handle_mcp_request(&session, &read, db).await.unwrap();
+    assert_eq!(response["error"]["code"], -32000);
+    let (status, _) =
+        handle_rest_request(&session, "POST", "/api/v1/mcp", &read.to_string(), db).await;
+    assert_eq!(status, 403);
+
+    set_logged_in(&mut *session.lock().await, "other-1", "Another account");
+    let response = handle_mcp_request_bound(&session, &send, db, &Some("other-thread".into()))
+        .await
+        .unwrap();
+    assert_eq!(response["result"]["isError"], true);
+    assert!(response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("wrong_thread"));
+    let response = handle_mcp_request(&session, &read, db).await.unwrap();
+    assert_eq!(response["error"]["code"], -32000);
+
+    set_logged_in(&mut *session.lock().await, "owner-1", "Profile owner");
+    let (status, response) = handle_rest_request(&session, "GET", "/api/v1/status", "", db).await;
+    assert_eq!(status, 200);
+    assert_eq!(response["threads_in_db"], 1);
 }

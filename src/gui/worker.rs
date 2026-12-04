@@ -431,16 +431,19 @@ pub(super) async fn handle_mobile_sync_controls(
 
 pub enum WorkerCmd {
     /// Select a Desktop backup without blocking the GUI.
-    PickDesktopBackup,
+    PickDesktopBackup {
+        operation: std::sync::Arc<BackupOperation>,
+    },
     /// Recover a verified key from the locally signed-in Zalo app.
     RecoverDesktopBackupKey {
         path: std::path::PathBuf,
+        operation: std::sync::Arc<BackupOperation>,
     },
     /// Import a Desktop backup for the active account.
     ImportDesktopBackup {
         path: std::path::PathBuf,
         key: zeroize::Zeroizing<String>,
-        account_id: String,
+        operation: std::sync::Arc<BackupOperation>,
     },
     /// Read OS authorization without prompting.
     ReadNotificationAuthorization {
@@ -557,6 +560,12 @@ pub enum WorkerCmd {
     FetchStickerImage {
         key: String,
         url: String,
+    },
+    /// Decode a restored image for the originating account's cache generation.
+    FetchBackupImage {
+        scope: std::sync::Arc<BackupMediaScope>,
+        key: String,
+        media_id: String,
     },
     FetchZInstantCard {
         msg_id: String,
@@ -733,6 +742,7 @@ pub enum WorkerCmd {
         url: String,
         file_name: String,
         download_dir: String,
+        backup_scope: std::sync::Arc<BackupMediaScope>,
     },
     /// Save a photo or video into the OS user's Downloads folder
     /// ([`crate::account_manager::os_downloads_dir`]); answered with `GuiEvent::MediaSaved`.
@@ -740,6 +750,7 @@ pub enum WorkerCmd {
         url: String,
         /// Display name or title; used as the file name when it looks like one.
         file_name: String,
+        backup_scope: std::sync::Arc<BackupMediaScope>,
     },
     /// Tải bytes tài liệu (giới hạn 10MB) + trích text xem trước trong app.
     FetchDocPreview {
@@ -761,9 +772,7 @@ pub enum WorkerCmd {
     },
 }
 
-pub(super) static BACKUP_CANCEL: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-pub(super) static BACKUP_RUNNING: std::sync::atomic::AtomicBool =
+static BACKUP_RUNNING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 pub(super) static WORKER_TX: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<WorkerCmd>> =
@@ -2029,6 +2038,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
 
                 let mut current_qr_task: Option<tokio::task::JoinHandle<()>> = None;
                 let mut current_password_task: Option<tokio::task::JoinHandle<()>> = None;
+                let mut backup_operation: Option<std::sync::Arc<BackupOperation>> = None;
 
                 let media_decode_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(
                     crate::media_resources::ACTIVE_JOBS,
@@ -2063,51 +2073,90 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                 let history_pending_persist = std::sync::Arc::new(std::sync::Mutex::new(
                     std::collections::HashMap::<(u64, u64, String), Thread>::new(),
                 ));
+                // Each permit covers the BLOB, decode, and result until the GUI consumes it.
+                let backup_image_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
                 while let Some(cmd) = cmd_rx.recv().await {
                     match cmd {
-                        WorkerCmd::PickDesktopBackup => {
+                        WorkerCmd::PickDesktopBackup { operation } => {
+                            backup_operation = Some(operation.clone());
                             let tx = gui_tx.clone();
+                            let ctx = egui_ctx.clone();
                             tokio::task::spawn_blocking(move || {
-                                let path = super::attachments::pick_single_file();
-                                let _ = tx.send(GuiEvent::BackupFileSelected(path));
+                                let path = if operation.is_cancelled() {
+                                    None
+                                } else {
+                                    super::attachments::pick_single_file()
+                                };
+                                let _ = tx.send(GuiEvent::BackupFileSelected { operation, path });
+                                ctx.request_repaint();
                             });
                         }
-                        WorkerCmd::RecoverDesktopBackupKey { path } => {
+                        WorkerCmd::RecoverDesktopBackupKey { path, operation } => {
+                            backup_operation = Some(operation.clone());
                             let tx = gui_tx.clone();
+                            let ctx = egui_ctx.clone();
+                            let session = session.clone();
                             tokio::spawn(async move {
-                                let result = crate::backup_recovery::recover(path, &BACKUP_CANCEL).await;
-                                let _ = tx.send(GuiEvent::BackupKeyRecovered(result));
+                                let valid = session.lock().await.login.as_ref()
+                                    .is_some_and(|login| login.uin == operation.account_id);
+                                let result = if valid && !operation.is_cancelled() {
+                                    crate::backup_recovery::recover(path, &operation.cancelled).await
+                                } else {
+                                    Err("Đã hủy tìm khóa".into())
+                                };
+                                let _ = tx.send(GuiEvent::BackupKeyRecovered { operation, result });
+                                ctx.request_repaint();
                             });
                         }
-                        WorkerCmd::ImportDesktopBackup { path, key, account_id } => {
+                        WorkerCmd::ImportDesktopBackup { path, key, operation } => {
                             use std::sync::atomic::Ordering;
                             if BACKUP_RUNNING.swap(true, Ordering::SeqCst) {
-                                let _ = gui_tx.send(GuiEvent::BackupImportFinished { account_id, result: Err("Đang có bản sao lưu khác được nhập".into()) });
+                                let _ = gui_tx.send(GuiEvent::BackupImportFinished {
+                                    operation,
+                                    result: Err("Đang có bản sao lưu khác được nhập".into()),
+                                });
+                                egui_ctx.request_repaint();
                                 continue;
                             }
 
+                            backup_operation = Some(operation.clone());
                             let tx = gui_tx.clone();
+                            let ctx = egui_ctx.clone();
                             let session_clone = session.clone();
                             tokio::spawn(async move {
-                                let valid = session_clone.lock().await.login.as_ref().is_some_and(|login| login.uin == account_id);
-                                if !valid {
-                                    BACKUP_RUNNING.store(false, Ordering::SeqCst);
-                                    let _ = tx.send(GuiEvent::BackupImportFinished { account_id, result: Err("Tài khoản đã thay đổi".into()) });
-                                    return;
-                                }
-                                let task_account = account_id.clone();
-                                let progress_tx = tx.clone();
-                                let result = tokio::task::spawn_blocking(move || {
-                                    let file = std::fs::File::open(path).map_err(|_| "Không thể mở tệp sao lưu".to_string())?;
-                                    let mut store = crate::store::MessageStore::open_for_backup_account(&task_account).map_err(|_| "Không thể mở dữ liệu cục bộ".to_string())?;
-                                    let report = crate::backup::import_encrypted_backup_with_progress(file, &key, &task_account, &mut store, &BACKUP_CANCEL, &|phase| { let _ = progress_tx.send(GuiEvent::BackupProgress(phase.to_owned())); })
-                                        .map_err(|e| e.to_string())?;
-                                    let mut threads = Vec::new();
-                                    let refreshed = store.hydrate_threads(&mut threads, crate::store::MessageStore::PRELOAD_MSGS).is_ok();
-                                    Ok((report, threads, refreshed))
-                                }).await.unwrap_or_else(|_| Err("Tác vụ nhập kết thúc ngoài dự kiến".into()));
+                                let valid = session_clone.lock().await.login.as_ref()
+                                    .is_some_and(|login| login.uin == operation.account_id);
+                                let result = if !valid {
+                                    Err("Tài khoản đã thay đổi".into())
+                                } else {
+                                    let task = operation.clone();
+                                    let progress_tx = tx.clone();
+                                    let progress_ctx = ctx.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        if task.is_cancelled() {
+                                            return Err("Đã hủy nhập bản sao lưu".into());
+                                        }
+                                        let file = std::fs::File::open(path).map_err(|_| "Không thể mở tệp sao lưu".to_string())?;
+                                        let mut store = crate::store::MessageStore::open_for_backup_account(&task.account_id)
+                                            .map_err(|_| "Không thể mở dữ liệu cục bộ".to_string())?;
+                                        let report = crate::backup::import_encrypted_backup_with_progress(
+                                            file, &key, &task.account_id, &mut store, &task.cancelled, &|phase| {
+                                                let _ = progress_tx.send(GuiEvent::BackupProgress {
+                                                    operation: task.clone(),
+                                                    phase: phase.to_owned(),
+                                                });
+                                                progress_ctx.request_repaint();
+                                            },
+                                        ).map_err(|e| e.to_string())?;
+                                        let mut threads = Vec::new();
+                                        let refreshed = store.hydrate_threads(&mut threads, crate::store::MessageStore::PRELOAD_MSGS).is_ok();
+                                        Ok((report, threads, refreshed))
+                                    }).await.unwrap_or_else(|_| Err("Tác vụ nhập kết thúc ngoài dự kiến".into()))
+                                };
+                                // Wipe must see the import's terminal event before publishing its own.
+                                let _ = tx.send(GuiEvent::BackupImportFinished { operation, result });
                                 BACKUP_RUNNING.store(false, Ordering::SeqCst);
-                                let _ = tx.send(GuiEvent::BackupImportFinished { account_id, result });
+                                ctx.request_repaint();
                             });
                         }
                         WorkerCmd::ReadNotificationAuthorization { request_id }
@@ -2150,7 +2199,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             });
                         }
                         WorkerCmd::Logout => {
-                            BACKUP_CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
+                            if let Some(operation) = backup_operation.take() {
+                                operation.cancel();
+                            }
                             let cur_uin = {
                                 let s = session.lock().await;
                                 s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default()
@@ -2171,6 +2222,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             egui_ctx.request_repaint();
                         }
                         WorkerCmd::ForgetLockAndSignOutAll => {
+                            if let Some(operation) = backup_operation.take() {
+                                operation.cancel();
+                            }
                             forget_lock_and_sign_out_all(
                                 &mut current_qr_task,
                                 &mut current_password_task,
@@ -2184,7 +2238,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             .await;
                         }
                         WorkerCmd::SwitchAccount { target_uin } => {
-                            BACKUP_CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
+                            if let Some(operation) = backup_operation.take() {
+                                operation.cancel();
+                            }
                             // A login left pending by "add account" must not sign in
                             // after the user went back to an existing account.
                             QR_LOGIN_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -2239,7 +2295,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             }
                         }
                         WorkerCmd::WipeLocalData => {
-                            BACKUP_CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
+                            if let Some(operation) = backup_operation.take() {
+                                operation.cancel();
+                            }
                             while BACKUP_RUNNING.load(std::sync::atomic::Ordering::SeqCst) {
                                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                             }
@@ -4629,9 +4687,10 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
-                                let local_only = msg.id.is_empty()
-                                    || msg.id.starts_with("out_")
-                                    || msg.id.starts_with("local_");
+                                let local_only = !msg.is_restored()
+                                    && (msg.id.is_empty()
+                                        || msg.id.starts_with("out_")
+                                        || msg.id.starts_with("local_"));
                                 let res: anyhow::Result<serde_json::Value> = if local_only {
                                     Ok(serde_json::json!({}))
                                 } else {
@@ -4643,7 +4702,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         let uin = s.login.as_ref().map(|l| l.uin.as_str()).unwrap_or_default();
                                         let db_path = crate::store::db_path_for_account(uin);
                                         let (tid, mid, ts) =
-                                            (to_id.clone(), msg.id.clone(), msg.ts);
+                                            (to_id.clone(), msg.storage_message_id().to_owned(), msg.ts);
                                         let _ = tokio::task::spawn_blocking(move || {
                                             if let Ok(mut store) =
                                                 crate::store::MessageStore::open(&db_path)
@@ -4655,7 +4714,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         if session_matches_active(&s) {
                                             let _ = gui_tx_clone.send(GuiEvent::MessageDeleted {
                                                 thread_id: to_id,
-                                                msg_id: msg.id.clone(),
+                                                msg_id: if msg.id.is_empty() { msg.storage_message_id().to_owned() } else { msg.id },
                                                 ts: msg.ts,
                                             });
                                         }
@@ -4690,9 +4749,10 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
-                                let local_only = msg.id.is_empty()
-                                    || msg.id.starts_with("out_")
-                                    || msg.id.starts_with("local_");
+                                let local_only = !msg.is_restored()
+                                    && (msg.id.is_empty()
+                                        || msg.id.starts_with("out_")
+                                        || msg.id.starts_with("local_"));
                                 if local_only {
                                     let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(
                                         "Không thể thu hồi: tin nhắn chưa có mã máy chủ, vui lòng thử lại sau vài giây"
@@ -4704,9 +4764,23 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 match crate::chat::recall_message(&s, &to_id, is_group, &msg).await
                                 {
                                     Ok(resp) if resp_error_code(&resp).is_none() => {
+                                        if msg.is_outgoing {
+                                            let uin = s.login.as_ref().map(|l| l.uin.as_str()).unwrap_or_default();
+                                            let db_path = crate::store::db_path_for_account(uin);
+                                            let (tid, mid, ts) =
+                                                (to_id.clone(), msg.storage_message_id().to_owned(), msg.ts);
+                                            let _ = tokio::task::spawn_blocking(move || {
+                                                if let Ok(mut store) = crate::store::MessageStore::open(&db_path) {
+                                                    let _ = store.mark_outgoing_recalled(&tid, &mid, ts);
+                                                }
+                                            }).await;
+                                        }
+                                        if !session_matches_active(&s) {
+                                            return;
+                                        }
                                         let _ = gui_tx_clone.send(GuiEvent::MessageRecalled {
                                             thread_id: to_id,
-                                            msg_id: msg.id.clone(),
+                                            msg_id: if msg.id.is_empty() { msg.storage_message_id().to_owned() } else { msg.id },
                                             ts: msg.ts,
                                         });
                                     }
@@ -4992,35 +5066,31 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 ctx_clone.request_repaint();
                             });
                         }
-                        WorkerCmd::FetchStickerImage { key, url } => {
-                            if let Some(id) = url.strip_prefix("backup-media:").map(str::to_owned) {
-                                let tx = gui_tx.clone();
-                                let ctx = egui_ctx.clone();
-                                let account = crate::account_manager::active_uin();
-                                tokio::task::spawn_blocking(move || {
-                                    let result = (|| -> anyhow::Result<_> {
-                                        let store = crate::store::MessageStore::open_for_backup_account(&account)?;
-                                        let bytes: Vec<u8> = store.conn.query_row(
-                                            "SELECT data FROM backup_media WHERE msg_id=?1 AND length(data)<=?2",
-                                            rusqlite::params![id, 64_i64 * 1024 * 1024], |row| row.get(0),
-                                        )?;
-                                        crate::backup::decode_backup_image(&bytes)
-                                    })();
-                                    if account != crate::account_manager::active_uin() {
-                                        return;
+                        WorkerCmd::FetchBackupImage { scope, key, media_id } => {
+                            let tx = gui_tx.clone();
+                            let ctx = egui_ctx.clone();
+                            let admission = backup_image_sem.clone();
+                            tokio::spawn(async move {
+                                let mut image = None;
+                                if scope.is_current() {
+                                    if let Ok(permit) = admission.acquire_owned().await {
+                                        let task_scope = scope.clone();
+                                        let max_dim = ctx.input(|i| i.max_texture_side)
+                                            .min(target_decode_max_dim(&key) as usize) as u32;
+                                        image = tokio::task::spawn_blocking(move || {
+                                            if !task_scope.is_current() {
+                                                return None;
+                                            }
+                                            let image = load_backup_image(&task_scope.account_id, &media_id, max_dim).ok()?;
+                                            Some((image, permit))
+                                        }).await.unwrap_or_default();
                                     }
-                                    let event = match result {
-                                        Ok(img) => {
-                                            let size = [img.width() as usize, img.height() as usize];
-                                            GuiEvent::StickerImageReady { key, image: egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()) }
-                                        }
-                                        Err(_) => GuiEvent::StickerImageFailed { key, permanent: true },
-                                    };
-                                    let _ = tx.send(event);
-                                    ctx.request_repaint();
-                                });
-                                continue;
-                            }
+                                }
+                                let _ = tx.send(GuiEvent::BackupImageFetched { scope, key, image });
+                                ctx.request_repaint();
+                            });
+                        }
+                        WorkerCmd::FetchStickerImage { key, url } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
@@ -6323,17 +6393,18 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             url,
                             file_name,
                             download_dir,
+                            backup_scope,
                         } => {
                             if let Some(id) = url.strip_prefix("backup-media:").map(str::to_owned) {
                                 let tx = gui_tx.clone();
                                 let ctx = egui_ctx.clone();
-                                let account = crate::account_manager::active_uin();
                                 tokio::task::spawn_blocking(move || {
-                                    let result = save_backup_media(&account, &id, &file_name, &download_dir);
-                                    if let Ok((_, path)) = &result {
-                                        let ext = std::path::Path::new(path).extension().and_then(|v| v.to_str()).unwrap_or("").to_ascii_lowercase();
-                                        if matches!(ext.as_str(), "mp4" | "mov" | "mkv") { open_recovered_video(path); }
-                                    }
+                                    let dir = if download_dir.trim().is_empty() {
+                                        std::path::Path::new("downloads")
+                                    } else {
+                                        std::path::Path::new(download_dir.trim())
+                                    };
+                                    let result = save_backup_media(&backup_scope, &id, &file_name, dir);
                                     let _ = tx.send(GuiEvent::FileDownloaded(result));
                                     ctx.request_repaint();
                                 });
@@ -6362,7 +6433,18 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 ctx_clone.request_repaint();
                             });
                         }
-                        WorkerCmd::SaveMedia { url, file_name } => {
+                        WorkerCmd::SaveMedia { url, file_name, backup_scope } => {
+                            if let Some(id) = url.strip_prefix("backup-media:").map(str::to_owned) {
+                                let tx = gui_tx.clone();
+                                let ctx = egui_ctx.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let dir = crate::account_manager::os_downloads_dir();
+                                    let result = save_backup_media(&backup_scope, &id, &file_name, &dir);
+                                    let _ = tx.send(GuiEvent::MediaSaved { url, result });
+                                    ctx.request_repaint();
+                                });
+                                continue;
+                            }
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
@@ -7296,13 +7378,38 @@ mod streaming_download_tests {
     }
 }
 
+fn load_backup_image(account: &str, media_id: &str, max_dim: u32) -> anyhow::Result<egui::ColorImage> {
+    const MAX_FILE_BYTES: i64 = crate::backup::MAX_BACKUP_PREVIEW_BYTES as i64;
+    anyhow::ensure!(max_dim > 0, "Kích thước ảnh xem trước không được hỗ trợ");
+    let bytes: Vec<u8> = {
+        let store = crate::store::MessageStore::open_for_backup_account(account)?;
+        store.conn.query_row(
+            "SELECT coalesce(preview_data, data) FROM backup_media WHERE msg_id=?1 AND
+             ((preview_data IS NOT NULL AND length(preview_data)<=?2)
+             OR (preview_data IS NULL AND length(data)<=?2))",
+            rusqlite::params![media_id, MAX_FILE_BYTES],
+            |row| row.get(0),
+        )?
+    };
+    let mut image = image::DynamicImage::ImageRgba8(crate::backup::decode_backup_image(&bytes)?);
+    if image.width() > max_dim || image.height() > max_dim {
+        image = image.thumbnail(max_dim, max_dim);
+    }
+    let rgba = image.into_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    Ok(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+}
+
 fn save_backup_media(
-    account: &str,
+    scope: &BackupMediaScope,
     msg_id: &str,
     file_name: &str,
-    download_dir: &str,
+    dir: &std::path::Path,
 ) -> Result<(String, String), String> {
-    let store = crate::store::MessageStore::open_for_backup_account(account)
+    if !scope.is_current() {
+        return Err("Tài khoản đã thay đổi".into());
+    }
+    let store = crate::store::MessageStore::open_for_backup_account(&scope.account_id)
         .map_err(|_| "Không thể mở dữ liệu cục bộ".to_string())?;
     let extension: String = store
         .conn
@@ -7320,12 +7427,7 @@ fn save_backup_media(
         name.push('.');
         name.push_str(&extension);
     }
-    let dir = if download_dir.trim().is_empty() {
-        std::path::PathBuf::from("downloads")
-    } else {
-        std::path::PathBuf::from(download_dir.trim())
-    };
-    std::fs::create_dir_all(&dir).map_err(|_| "Không thể tạo thư mục lưu tệp".to_string())?;
+    std::fs::create_dir_all(dir).map_err(|_| "Không thể tạo thư mục lưu tệp".to_string())?;
     for suffix in 0..10000u32 {
         let chosen = if suffix == 0 {
             name.clone()
@@ -7359,19 +7461,4 @@ fn save_backup_media(
         }
     }
     Err("Không thể tìm tên tệp còn trống".to_string())
-}
-
-fn open_recovered_video(path: &str) {
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg(path).spawn();
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
-    }
 }

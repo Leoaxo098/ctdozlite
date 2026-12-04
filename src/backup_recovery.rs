@@ -120,7 +120,7 @@ impl Drop for DebugJob {
 #[cfg(target_os = "windows")]
 pub async fn recover(
     path: std::path::PathBuf,
-    cancel: &'static std::sync::atomic::AtomicBool,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<zeroize::Zeroizing<String>, String> {
     use futures_util::{SinkExt, StreamExt};
     use std::{io::Read, os::windows::process::CommandExt, sync::atomic::Ordering, time::Duration};
@@ -197,26 +197,6 @@ pub async fn recover(
     }
     Err("Không tìm thấy khóa phù hợp. Hãy bảo đảm Zalo đã đăng nhập cùng tài khoản và thử lại".into())
     }.await;
-    // Close the temporary browser through its own debugger before restoring Zalo.
-    let version_endpoint = format!("http://127.0.0.1:{port}/json/version");
-    if let Ok(response) = client.get(version_endpoint).send().await {
-        if let Ok(version) = response.json::<serde_json::Value>().await {
-            if let Some(ws) = version.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) {
-                if ws.starts_with(&format!("ws://127.0.0.1:{port}/devtools/browser/")) {
-                    if let Ok(Ok((mut socket, _))) = tokio::time::timeout(
-                        Duration::from_secs(2),
-                        tokio_tungstenite::connect_async(ws),
-                    )
-                    .await
-                    {
-                        let _ = socket
-                            .send(Message::Text(r#"{"id":1,"method":"Browser.close"}"#.into()))
-                            .await;
-                    }
-                }
-            }
-        }
-    }
     let closed = job.close();
     let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let mut stopped = false;
@@ -239,7 +219,7 @@ pub async fn recover(
 #[cfg(not(target_os = "windows"))]
 pub async fn recover(
     _: std::path::PathBuf,
-    _: &'static std::sync::atomic::AtomicBool,
+    _: &std::sync::atomic::AtomicBool,
 ) -> Result<zeroize::Zeroizing<String>, String> {
     Err("Tự tìm khóa hiện chỉ hỗ trợ Windows".into())
 }

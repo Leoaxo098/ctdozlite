@@ -29,6 +29,113 @@ fn thread(messages: Vec<ChatMessage>) -> Thread {
     }
 }
 
+fn restored(id: &str, sender: &str) -> ChatMessage {
+    let mut message = message(id, "backup-client");
+    message.wire_ref = WireMessageRef::from_raw(&json!({
+        "msgId": "backup-server",
+        "cliMsgId": "backup-client",
+        "fromUid": sender,
+    }));
+    message.backup_media_ref = Some("backup-media:backup:local".into());
+    message
+}
+
+#[test]
+fn restored_alias_uses_wire_server_id_for_actions() {
+    let message = restored("backup:local", "42");
+    assert_eq!(message.action_message_id().unwrap(), "backup-server");
+}
+
+#[test]
+fn live_echo_merges_into_an_existing_restored_row() {
+    let mut target = thread(vec![restored("backup:local", "42")]);
+    merge_thread_into(
+        &mut target,
+        thread(vec![message("backup-server", "")]),
+        false,
+    );
+    assert_eq!(target.messages.len(), 1);
+    assert_eq!(target.messages[0].id, "backup:local");
+}
+
+#[test]
+fn restored_row_enriches_live_row_without_replacing_action_id() {
+    let mut live = message("backup-server", "backup-client");
+    live.wire_ref = WireMessageRef::from_raw(&json!({"uidFrom": "42"}));
+    let mut target = thread(vec![live]);
+    merge_thread_into(
+        &mut target,
+        thread(vec![restored("backup:local", "0")]),
+        false,
+    );
+    assert_eq!(target.messages.len(), 1);
+    assert_eq!(target.messages[0].id, "backup-server");
+    assert_eq!(
+        target.messages[0].backup_local_id.as_deref(),
+        Some("backup:local")
+    );
+}
+
+#[test]
+fn restored_wire_enriches_a_unique_legacy_client_only_row() {
+    let mut legacy = message("backup-client", "backup-client");
+    legacy.wire_ref = WireMessageRef::from_raw(&json!({"uidFrom": "42"}));
+    legacy.is_outgoing = false;
+    let mut backup = restored("backup:local", "42");
+    backup.is_outgoing = false;
+    let mut target = thread(vec![legacy]);
+    merge_thread_into(&mut target, thread(vec![backup]), false);
+    assert_eq!(target.messages.len(), 1);
+    assert_eq!(target.messages[0].id, "backup-client");
+    assert_eq!(
+        target.messages[0].action_message_id().unwrap(),
+        "backup-server"
+    );
+}
+
+#[test]
+fn restored_row_does_not_merge_across_conflicting_wire_server_ids() {
+    let mut live = message("backup-server", "backup-client");
+    live.wire_ref = WireMessageRef::from_raw(&json!({
+        "msgId": "different-server",
+        "cliMsgId": "backup-client",
+        "fromUid": "42",
+    }));
+    let mut target = thread(vec![live]);
+    merge_thread_into(
+        &mut target,
+        thread(vec![restored("backup:local", "42")]),
+        false,
+    );
+    assert_eq!(target.messages.len(), 2);
+}
+
+#[test]
+fn merging_restored_media_does_not_revive_a_recalled_outgoing_message() {
+    let mut recalled = message("backup-server", "");
+    recalled.text = "[Tin nhắn đã thu hồi]".into();
+    let mut target = thread(vec![recalled]);
+    merge_thread_into(
+        &mut target,
+        thread(vec![restored("backup:local", "42")]),
+        false,
+    );
+    assert!(target.messages[0].backup_media_ref.is_none());
+}
+
+#[test]
+fn recalled_incoming_message_keeps_its_restored_media() {
+    let mut backup = restored("backup:local", "42");
+    backup.is_outgoing = false;
+    let mut incoming = message("backup-server", "backup-client");
+    incoming.is_outgoing = false;
+    incoming.text = "[Tin nhắn đã thu hồi]".into();
+    let mut target = thread(vec![backup]);
+    merge_thread_into(&mut target, thread(vec![incoming]), false);
+    assert!(target.messages[0].text.starts_with("[Đã thu hồi]"));
+    assert!(target.messages[0].backup_media_ref.is_some());
+}
+
 #[test]
 fn distinct_server_ids_survive_when_text_and_time_match() {
     let mut target = thread(vec![message("server-a", "client-a")]);
@@ -205,12 +312,18 @@ fn group_history_preserves_distinct_server_ids_when_text_and_time_match() {
 #[test]
 fn preview_parser_retains_legacy_id_and_explicit_wire_namespaces() {
     let mut threads = vec![thread(Vec::new())];
-    zalo_rust::chat::merge_previews(&mut threads, &json!({"error_code":0,"data":[{"messages":[
-        {"globalMsgId":"server-a","cliMsgId":"client-a","idTo":"contact-1","uidFrom":"0","content":"First"},
-        {"cliMsgId":"client-only","idTo":"contact-1","uidFrom":"0","content":"Second"}
-    ]}]}));
+    zalo_rust::chat::merge_previews(
+        &mut threads,
+        &json!({"error_code":0,"data":[{"messages":[
+            {"globalMsgId":"server-a","cliMsgId":"client-a","idTo":"contact-1","uidFrom":"0","content":"First"},
+            {"cliMsgId":"client-only","idTo":"contact-1","uidFrom":"0","content":"Second"}
+        ]}]}),
+    );
     assert_eq!(threads[0].messages[0].id, "client-a");
-    assert_eq!(threads[0].messages[0].wire_ref.server_id, Some(json!("server-a")));
+    assert_eq!(
+        threads[0].messages[0].wire_ref.server_id,
+        Some(json!("server-a"))
+    );
     assert_eq!(threads[0].messages[0].client_message_id, "client-a");
     assert_eq!(threads[0].messages[1].id, "client-only");
     assert_eq!(threads[0].messages[1].client_message_id, "client-only");
@@ -263,7 +376,10 @@ fn legacy_stored_client_id_reconciles_without_changing_canonical_id() {
     zalo_rust::chat::merge_previews(&mut threads, &response);
     assert_eq!(threads[0].messages.len(), 1);
     assert_eq!(threads[0].messages[0].id, "client-legacy");
-    assert_eq!(threads[0].messages[0].wire_ref.server_id, Some(json!("server-a")));
+    assert_eq!(
+        threads[0].messages[0].wire_ref.server_id,
+        Some(json!("server-a"))
+    );
     zalo_rust::chat::merge_previews(&mut threads, &response);
     assert_eq!(threads[0].messages.len(), 1);
 }

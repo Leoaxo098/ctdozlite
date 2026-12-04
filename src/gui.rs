@@ -691,6 +691,41 @@ fn find_reaction_target<'a>(
     }
     None
 }
+/// One backup request and its cancellation state shared with the worker.
+pub struct BackupOperation {
+    account_id: String,
+    cancelled: std::sync::atomic::AtomicBool,
+}
+
+impl BackupOperation {
+    fn cancel(&self) {
+        self.cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Identifies the account and cache generation for a restored-media request.
+pub struct BackupMediaScope {
+    account_id: String,
+    generation: u64,
+    retired: std::sync::atomic::AtomicBool,
+}
+
+impl BackupMediaScope {
+    fn is_current(&self) -> bool {
+        !self.retired.load(std::sync::atomic::Ordering::SeqCst)
+            && self.account_id == crate::account_manager::active_uin()
+    }
+}
+
+struct PendingTextureUpload {
+    image: egui::ColorImage,
+    backup: Option<(std::sync::Arc<BackupMediaScope>, tokio::sync::OwnedSemaphorePermit)>,
+}
+
 pub enum GuiEvent {
     /// Terminal response for a Settings authorization action.
     NotificationAuthorization {
@@ -701,14 +736,23 @@ pub enum GuiEvent {
         >,
     },
     /// Result of a user-initiated backup file selection.
-    BackupFileSelected(Option<std::path::PathBuf>),
+    BackupFileSelected {
+        operation: std::sync::Arc<BackupOperation>,
+        path: Option<std::path::PathBuf>,
+    },
     /// Result of temporary local backup-key recovery.
-    BackupKeyRecovered(Result<zeroize::Zeroizing<String>, String>),
+    BackupKeyRecovered {
+        operation: std::sync::Arc<BackupOperation>,
+        result: Result<zeroize::Zeroizing<String>, String>,
+    },
     /// Non-sensitive phase update from the importer.
-    BackupProgress(String),
+    BackupProgress {
+        operation: std::sync::Arc<BackupOperation>,
+        phase: String,
+    },
     /// Terminal response for the local backup import.
     BackupImportFinished {
-        account_id: String,
+        operation: std::sync::Arc<BackupOperation>,
         result: Result<(crate::backup::BackupImportSummary, Vec<Thread>, bool), String>,
     },
     QrReady {
@@ -765,6 +809,12 @@ pub enum GuiEvent {
     StickerImageFailed {
         key: String,
         permanent: bool,
+    },
+    /// A restored image and the permit covering its decoded pixels until the UI consumes them.
+    BackupImageFetched {
+        scope: std::sync::Arc<BackupMediaScope>,
+        key: String,
+        image: Option<(egui::ColorImage, tokio::sync::OwnedSemaphorePermit)>,
     },
     ZInstantCardLoaded {
         msg_id: String,
@@ -2033,7 +2083,7 @@ pub struct ZaloGuiApp {
     /// Tracks sticker/avatar/thumb URLs that failed to download: `(attempts, last_failed_at)`.
     failed_stickers: HashMap<String, (u8, std::time::Instant)>,
     /// Decoded non-call textures queued for bounded per-frame GPU upload.
-    pending_texture_uploads: VecDeque<(String, egui::ColorImage)>,
+    pending_texture_uploads: VecDeque<(String, PendingTextureUpload)>,
     emoji_textures: HashMap<String, TextureHandle>,
     app_logo_texture: Option<TextureHandle>,
     sticker_store_packs: Vec<crate::chat::StickerPackInfo>,
@@ -2145,7 +2195,7 @@ pub struct ZaloGuiApp {
     settings_modal_open: bool,
     backup_file: Option<std::path::PathBuf>,
     backup_key: zeroize::Zeroizing<String>,
-    backup_busy: bool,
+    backup_operation: Option<std::sync::Arc<BackupOperation>>,
     backup_status: String,
     settings_tab: SettingsTab,
     storage_media_expanded: bool,
@@ -2373,6 +2423,7 @@ impl ZaloGuiApp {
 
         // Media written from the first frame on must land in this account's cache.
         crate::account_manager::set_active_uin(&user_uin);
+        set_backup_media_scope(&user_uin);
 
         // main() already read threads_cache.json and hydrated it from SQLite; reading, merging,
         // hydrating and rewriting the cache again here doubled startup I/O.
@@ -2596,7 +2647,7 @@ impl ZaloGuiApp {
             settings_modal_open: false,
             backup_file: None,
             backup_key: zeroize::Zeroizing::new(String::new()),
-            backup_busy: false,
+            backup_operation: None,
             backup_status: String::new(),
             settings_tab: SettingsTab::General,
             storage_media_expanded: false,
@@ -2814,7 +2865,38 @@ pub(crate) fn can_attempt_sticker_fetch(
 /// Canonical cache key for photo/link thumbnails so `.jxl` and `.jpg` variants share one texture and cache file.
 pub(crate) fn thumb_cache_key(url: &str) -> String {
     let canonical = crate::store::jxl_to_jpg_url(url);
-    format!("thumb_{}", crate::crypto::md5_hex(&canonical))
+    media_texture_key("thumb_", &canonical)
+}
+
+fn media_texture_key(prefix: &str, url: &str) -> String {
+    let hash = crate::crypto::md5_hex(url);
+    if url.starts_with("backup-media:") {
+        BACKUP_MEDIA_SCOPE.with(|scope| format!("{prefix}backup_{}_{hash}", scope.borrow().generation))
+    } else {
+        format!("{prefix}{hash}")
+    }
+}
+
+fn retire_backup_media_scope() {
+    backup_media_scope()
+        .retired
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn backup_media_scope() -> std::sync::Arc<BackupMediaScope> {
+    BACKUP_MEDIA_SCOPE.with(|scope| scope.borrow().clone())
+}
+
+fn set_backup_media_scope(account_id: &str) {
+    retire_backup_media_scope();
+    BACKUP_MEDIA_SCOPE.with(|scope| {
+        let generation = scope.borrow().generation.wrapping_add(1);
+        scope.replace(std::sync::Arc::new(BackupMediaScope {
+            account_id: account_id.to_owned(),
+            generation,
+            retired: Default::default(),
+        }));
+    });
 }
 
 /// Returns `true` when `key` has reached `MAX_STICKER_FETCH_ATTEMPTS`.
@@ -2953,6 +3035,12 @@ pub(super) fn install_uploaded_texture<T>(
 thread_local! {
     static FRAME_TOUCHED_TEXTURES: std::cell::RefCell<HashSet<String>> =
         std::cell::RefCell::new(HashSet::new());
+    static BACKUP_MEDIA_SCOPE: std::cell::RefCell<std::sync::Arc<BackupMediaScope>> =
+        std::cell::RefCell::new(std::sync::Arc::new(BackupMediaScope {
+            account_id: String::new(),
+            generation: 0,
+            retired: Default::default(),
+        }));
 }
 
 pub(crate) fn mark_texture_used(key: &str) {
@@ -3100,9 +3188,8 @@ fn enqueue_fetch_cmd(
     {
         return;
     }
-    loading_stickers.insert(key);
-    if let Some(tx) = WORKER_TX.get() {
-        let _ = tx.send(cmd);
+    if WORKER_TX.get().is_some_and(|tx| tx.send(cmd).is_ok()) {
+        loading_stickers.insert(key);
     }
 }
 
@@ -3121,12 +3208,20 @@ pub(crate) fn queue_sticker_fetch(
     if url.is_empty() {
         return;
     }
-    enqueue_fetch_cmd(
-        loading_stickers,
-        failed_stickers,
-        key.clone(),
-        WorkerCmd::FetchStickerImage { key, url },
-    );
+    let cmd = if let Some(media_id) = url.strip_prefix("backup-media:") {
+        let scope = backup_media_scope();
+        if !scope.is_current() || scope.account_id.is_empty() {
+            return;
+        }
+        WorkerCmd::FetchBackupImage {
+            scope,
+            key: key.clone(),
+            media_id: media_id.to_owned(),
+        }
+    } else {
+        WorkerCmd::FetchStickerImage { key: key.clone(), url }
+    };
+    enqueue_fetch_cmd(loading_stickers, failed_stickers, key, cmd);
 }
 
 /// Queues background hydration of a ZInstant PC HTML OA card without borrowing `ZaloGuiApp`.
@@ -3288,23 +3383,22 @@ impl ZaloGuiApp {
     /// Ask the worker to save a photo/video into the OS Downloads folder, ignoring repeat
     /// clicks while the same URL is still being saved.
     pub(super) fn save_media(&mut self, url: String, file_name: String) {
-        if url.starts_with("backup-media:") {
-            if let Some(tx) = WORKER_TX.get() {
-                let _ = tx.send(WorkerCmd::DownloadFile {
-                    url,
-                    file_name,
-                    download_dir: self.settings.download_dir.clone(),
-                });
-            }
-            return;
-        }
-        if !self.saving_media.insert(url.clone()) {
+        if self.saving_media.contains(&url) {
             self.show_toast("⏳ Đang tải, vui lòng chờ…");
             return;
         }
-        self.show_toast("⏳ Đang tải về thư mục Downloads…");
-        if let Some(tx) = WORKER_TX.get() {
-            let _ = tx.send(WorkerCmd::SaveMedia { url, file_name });
+        if WORKER_TX.get().is_some_and(|tx| {
+            tx.send(WorkerCmd::SaveMedia {
+                url: url.clone(),
+                file_name,
+                backup_scope: backup_media_scope(),
+            })
+            .is_ok()
+        }) {
+            self.saving_media.insert(url);
+            self.show_toast("⏳ Đang tải về thư mục Downloads…");
+        } else {
+            self.show_toast("⚠️ Không thể khởi động tác vụ lưu tệp");
         }
     }
 
@@ -3877,11 +3971,50 @@ impl ZaloGuiApp {
         )
     }
 
-    /// Reset UI session state shared across normal logout and forgot-passcode sign-out.
-    fn reset_session_ui_after_logout(&mut self) {
+    fn start_backup_operation(
+        &mut self,
+        status: &str,
+        command: impl FnOnce(std::sync::Arc<BackupOperation>) -> WorkerCmd,
+    ) {
+        let operation = std::sync::Arc::new(BackupOperation {
+            account_id: self.user_uin.clone(),
+            cancelled: Default::default(),
+        });
+        if WORKER_TX
+            .get()
+            .is_some_and(|tx| tx.send(command(operation.clone())).is_ok())
+        {
+            self.backup_operation = Some(operation);
+            self.backup_status = status.into();
+        } else {
+            self.backup_status = "Không thể khởi động tác vụ sao lưu".into();
+        }
+    }
+
+    fn matches_backup_operation(&self, operation: &std::sync::Arc<BackupOperation>) -> bool {
+        self.is_logged_in
+            && self.user_uin == operation.account_id
+            && self.user_uin == crate::account_manager::active_uin()
+            && self
+                .backup_operation
+                .as_ref()
+                .is_some_and(|pending| std::sync::Arc::ptr_eq(pending, operation))
+    }
+
+    fn reset_backup_ui(&mut self) {
+        if let Some(operation) = self.backup_operation.take() {
+            operation.cancel();
+        }
         self.backup_key = zeroize::Zeroizing::new(String::new());
         self.backup_file = None;
-        BACKUP_CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.backup_status.clear();
+    }
+
+    /// Reset UI session state shared across normal logout and forgot-passcode sign-out.
+    fn reset_session_ui_after_logout(&mut self) {
+        self.reset_backup_ui();
+        set_backup_media_scope("");
+        self.image_viewer = None;
         self.is_logged_in = false;
         self.user_name.clear();
         self.user_uin.clear();
@@ -4014,7 +4147,11 @@ impl ZaloGuiApp {
             &mut self.pending_texture_uploads,
             MAX_TEXTURE_UPLOADS_PER_FRAME,
         );
-        for (key, image) in batch {
+        for (key, PendingTextureUpload { image, backup }) in batch {
+            if backup.as_ref().is_some_and(|(scope, _)| !scope.is_current()) {
+                self.loading_stickers.remove(&key);
+                continue;
+            }
             self.upload_decoded_texture(ctx, key, image);
         }
         if has_more {
@@ -4053,41 +4190,51 @@ impl ZaloGuiApp {
                 GuiEvent::NotificationAuthorization { request_id, result } => {
                     self.notification_authorization.finish(request_id, result);
                 }
-                GuiEvent::BackupProgress(phase) => {
-                    self.backup_status = phase;
+                GuiEvent::BackupProgress { operation, phase } => {
+                    if self.matches_backup_operation(&operation) && !operation.is_cancelled() {
+                        self.backup_status = phase;
+                    }
                 }
-                GuiEvent::BackupKeyRecovered(result) => {
-                    self.backup_busy = false;
+                GuiEvent::BackupKeyRecovered { operation, result } => {
+                    if !self.matches_backup_operation(&operation) {
+                        continue;
+                    }
+                    self.backup_operation = None;
                     match result {
-                        Ok(key)
-                            if self.is_logged_in
-                                && !BACKUP_CANCEL.load(std::sync::atomic::Ordering::SeqCst) =>
-                        {
+                        Ok(key) if !operation.is_cancelled() => {
                             self.backup_key = key;
                             self.backup_status =
                                 "Đã xác minh khóa. Hãy chọn Nhập bản sao lưu.".into();
                         }
-                        Ok(_) => self.backup_status = "Phiên đăng nhập đã kết thúc".into(),
+                        Ok(_) => self.backup_status = "Đã hủy tìm khóa".into(),
                         Err(error) => self.backup_status = error,
                     }
                 }
-                GuiEvent::BackupFileSelected(path) => {
-                    self.backup_key = zeroize::Zeroizing::new(String::new());
-                    self.backup_file = path;
+                GuiEvent::BackupFileSelected { operation, path } => {
+                    if !self.matches_backup_operation(&operation) {
+                        continue;
+                    }
+                    self.backup_operation = None;
+                    self.backup_status.clear();
+                    if let Some(path) = path.filter(|_| !operation.is_cancelled()) {
+                        self.backup_key = zeroize::Zeroizing::new(String::new());
+                        self.backup_file = Some(path);
+                    }
                 }
-                GuiEvent::BackupImportFinished { account_id, result } => {
-                    self.backup_busy = false;
+                GuiEvent::BackupImportFinished { operation, result } => {
+                    if !self.matches_backup_operation(&operation) {
+                        continue;
+                    }
+                    self.backup_operation = None;
                     self.backup_status = match result {
                         Ok((report, updates, refreshed)) => {
-                            if self.is_logged_in && self.user_uin == account_id {
-                                for incoming in updates {
-                                    if let Some(existing) =
-                                        self.threads.iter_mut().find(|t| t.id == incoming.id)
-                                    {
-                                        crate::chat::merge_thread_into(existing, incoming, false);
-                                    } else {
-                                        self.threads.push(incoming);
-                                    }
+                            for incoming in updates {
+                                if let Some(existing) =
+                                    self.threads.iter_mut().find(|t| t.id == incoming.id)
+                                {
+                                    crate::chat::merge_thread_into(existing, incoming, false);
+                                } else {
+                                    self.threads.push(incoming);
                                 }
                             }
                             format!("Đã nhập {} tin nhắn · {} tệp · {} loại chưa hỗ trợ · {} tệp không có trong sao lưu{}", report.messages_added, report.media_added, report.unsupported_records, report.missing_media, if refreshed { "" } else { " · Không thể làm mới hội thoại, hãy mở lại ứng dụng" })
@@ -4110,6 +4257,9 @@ impl ZaloGuiApp {
                     // Đổi acc: flush note pending của acc cũ TRƯỚC khi đổi identity,
                     // rồi clear cache workspace để acc mới không thấy/đè state cũ.
                     if self.user_uin != uin {
+                        self.reset_backup_ui();
+                        set_backup_media_scope(&uin);
+                        self.image_viewer = None;
                         self.flush_group_note_pending();
                         self.group_note_drafts.clear();
                         self.group_note_loaded.clear();
@@ -4665,6 +4815,7 @@ impl ZaloGuiApp {
                     self.status_msg = format!("Trực tuyến · Cập nhật {}", crate::ui::clock());
                 }
                 GuiEvent::SessionExpired(reason) => {
+                    self.reset_backup_ui();
                     let was_logged_in = self.is_logged_in;
                     self.is_logged_in = false;
                     if was_logged_in || self.qr_texture.is_none() {
@@ -4680,6 +4831,9 @@ impl ZaloGuiApp {
                     self.status_msg = format!("⚠️ {reason} — đang thử lại…");
                 }
                 GuiEvent::LocalDataWiped => {
+                    self.reset_backup_ui();
+                    set_backup_media_scope(&self.user_uin);
+                    self.image_viewer = None;
                     self.threads.clear();
                     self.unread_counts.clear();
                     self.reaction_unread_counts.clear();
@@ -4723,9 +4877,9 @@ impl ZaloGuiApp {
                     // Worker đã snapshot DB acc cũ trước khi switch — flush pending
                     // ở đây phòng trường hợp GUI còn draft treo chưa kịp lưu.
                     self.flush_group_note_pending();
-                    self.backup_key = zeroize::Zeroizing::new(String::new());
-                    self.backup_file = None;
-                    BACKUP_CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
+                    self.reset_backup_ui();
+                    set_backup_media_scope(&uin);
+                    self.image_viewer = None;
                     self.is_logged_in = true;
                     self.has_saved_credentials_cached = true;
                     self.pending_add_account_uin = None;
@@ -5241,7 +5395,7 @@ impl ZaloGuiApp {
                 } => {
                     if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                         t.messages.retain(|m| {
-                            !((!msg_id.is_empty() && m.id == msg_id)
+                            !((!msg_id.is_empty() && (m.id == msg_id || m.storage_message_id() == msg_id))
                                 || (msg_id.is_empty() && m.ts == ts))
                         });
                         if let Some(last) = t.messages.last() {
@@ -5259,31 +5413,11 @@ impl ZaloGuiApp {
                     let mut recalled_outgoing = false;
                     if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                         if let Some(m) = t.messages.iter_mut().find(|m| {
-                            (!msg_id.is_empty() && m.id == msg_id)
+                            (!msg_id.is_empty() && (m.id == msg_id || m.storage_message_id() == msg_id))
                                 || (msg_id.is_empty() && m.ts == ts)
                         }) {
-                            if m.is_outgoing {
-                                recalled_outgoing = true;
-                                m.text = "[Tin nhắn đã thu hồi]".into();
-                                m.link_url = None;
-                                m.link_thumb = None;
-                                m.photo_original_url = None;
-                                m.link_title = None;
-                                m.link_desc = None;
-                                m.link_src = None;
-                                m.sticker_id = None;
-                                m.sticker_cate_id = None;
-                                m.sticker_type = None;
-                                m.oa_card = None;
-                                m.media_group = None;
-                                m.kind = crate::message_model::MessageKind::Text;
-                            } else if !m.text.starts_with("[Đã thu hồi]") {
-                                if m.text.trim().is_empty() {
-                                    m.text = "[Tin nhắn đã thu hồi]".into();
-                                } else {
-                                    m.text = format!("[Đã thu hồi] {}", m.text);
-                                }
-                            }
+                            recalled_outgoing = m.is_outgoing;
+                            crate::chat::apply_recall_merge(m, "[Tin nhắn đã thu hồi]");
                         }
                         if let Some(last) = t.messages.last() {
                             t.preview = if last.text.trim() == "[Tin nhắn đã thu hồi]" {
@@ -5295,10 +5429,6 @@ impl ZaloGuiApp {
                         self.persist_threads_async();
                     }
                     if recalled_outgoing {
-                        let db = crate::store::db_path_for_account(&self.user_uin);
-                        if let Ok(mut st) = crate::store::MessageStore::open(&db) {
-                            let _ = st.mark_outgoing_recalled(&thread_id, &msg_id, ts);
-                        }
                         self.status_msg = "Đã thu hồi tin nhắn với mọi người".into();
                         self.show_toast("Đã thu hồi tin nhắn với mọi người");
                     } else {
@@ -5475,7 +5605,11 @@ impl ZaloGuiApp {
                     if is_call_texture_key(&key) {
                         self.upload_decoded_texture(ctx, key, image);
                     } else {
-                        push_pending_texture_upload(&mut self.pending_texture_uploads, key, image);
+                        push_pending_texture_upload(
+                            &mut self.pending_texture_uploads,
+                            key,
+                            PendingTextureUpload { image, backup: None },
+                        );
                     }
                 }
                 GuiEvent::StickerImageFailed { key, permanent } => {
@@ -5493,6 +5627,32 @@ impl ZaloGuiApp {
                             &key,
                         );
                         ctx.request_repaint();
+                    }
+                }
+                GuiEvent::BackupImageFetched { scope, key, image } => {
+                    // The generation is part of the key, so this only releases the originating request.
+                    if !scope.is_current() {
+                        self.loading_stickers.remove(&key);
+                        continue;
+                    }
+                    if !self.loading_stickers.contains(&key) {
+                        continue;
+                    }
+                    if let Some((image, permit)) = image {
+                        self.failed_stickers.remove(&key);
+                        push_pending_texture_upload(
+                            &mut self.pending_texture_uploads,
+                            key,
+                            PendingTextureUpload { image, backup: Some((scope, permit)) },
+                        );
+                    } else {
+                        handle_sticker_fetch_failure_ex(
+                            &mut self.loading_stickers,
+                            &mut self.failed_stickers,
+                            &key,
+                            std::time::Instant::now(),
+                            true,
+                        );
                     }
                 }
                 GuiEvent::ZInstantCardLoaded { msg_id, card } => {
@@ -6586,7 +6746,7 @@ impl eframe::App for ZaloGuiApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        BACKUP_CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.reset_backup_ui();
         if !self.allow_quit {
             use std::io::Write;
             let ts = std::time::SystemTime::now()
@@ -8068,6 +8228,9 @@ impl ZaloGuiApp {
         if !self.user_uin.is_empty() {
             self.pending_add_account_uin = Some(self.user_uin.clone());
         }
+        self.reset_backup_ui();
+        set_backup_media_scope("");
+        self.image_viewer = None;
         self.is_logged_in = false;
         self.user_name.clear();
         self.user_uin.clear();
