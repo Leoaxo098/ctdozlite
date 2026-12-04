@@ -245,7 +245,15 @@ impl ChatMessage {
         Ok(self.id.clone())
     }
 
+    pub(crate) fn allows_media_restore(&self) -> bool {
+        let text = self.text.trim();
+        !is_vanished_message(self)
+            && !(self.is_outgoing
+                && (text == "[Tin nhắn đã thu hồi]" || text.starts_with("[Đã thu hồi]")))
+    }
+
     pub fn merge_message_metadata(&mut self, incoming: &Self) -> bool {
+        let allows_media = self.allows_media_restore();
         let previous_mentions = self.resolved_mention_uids.clone();
         self.resolved_mention_uids
             .extend(incoming.resolved_mention_uids.clone());
@@ -256,12 +264,13 @@ impl ChatMessage {
             self.delivery,
             self.history_source.clone(),
         );
-        if incoming.kind != crate::message_model::MessageKind::Unknown {
+        if allows_media && incoming.kind != crate::message_model::MessageKind::Unknown {
             self.kind = incoming.kind;
         }
         // A system notice's text is built by the parser (e.g. poll votes); a stale label
         // such as "[Hình ảnh]" saved by an older build must not survive the merge.
-        let notice_text_changed = incoming.kind == crate::message_model::MessageKind::System
+        let notice_text_changed = allows_media
+            && incoming.kind == crate::message_model::MessageKind::System
             && !incoming.text.is_empty()
             && self.text != incoming.text;
         if notice_text_changed {
@@ -280,19 +289,20 @@ impl ChatMessage {
         if incoming.history_source.is_some() {
             self.history_source = incoming.history_source.clone();
         }
-        let gained_media_group = self.media_group.is_none() && incoming.media_group.is_some();
+        let gained_media_group = allows_media && self.media_group.is_none() && incoming.media_group.is_some();
         if gained_media_group {
             self.media_group = incoming.media_group.clone();
         }
         let cur_oa_richness = self.oa_card.as_ref().map_or(0, OaRichCard::richness);
-        let gained_oa_card = incoming
+        let gained_oa_card = allows_media
+            && incoming
             .oa_card
             .as_ref()
             .is_some_and(|c| c.richness() > cur_oa_richness);
         if gained_oa_card {
             self.oa_card = incoming.oa_card.clone();
         }
-        let gained_media_size = self.media_size.is_none() && incoming.media_size.is_some();
+        let gained_media_size = allows_media && self.media_size.is_none() && incoming.media_size.is_some();
         if gained_media_size {
             self.media_size = incoming.media_size;
         }
@@ -1749,37 +1759,38 @@ pub fn merge_thread_into(
                 existing_msg.ts = msg.ts;
                 existing_msg.time = msg.time;
             }
-            apply_recall_merge(existing_msg, &msg.text);
-            // Anti-recall: Retain sticker, link_url, link_thumb so user can still view recalled photos & media!
-            if existing_msg.sticker_id.is_none() && msg.sticker_id.is_some() {
-                existing_msg.sticker_id = msg.sticker_id;
-                existing_msg.sticker_cate_id = msg.sticker_cate_id;
-                existing_msg.sticker_type = msg.sticker_type;
+            if !is_vanished_message(existing_msg) {
+                apply_recall_merge(existing_msg, &msg.text);
             }
-            if existing_msg.backup_media_ref.is_none()
-                && !is_vanished_message(existing_msg)
-                && !(existing_msg.is_outgoing && existing_msg.text == "[Tin nhắn đã thu hồi]")
-            {
-                existing_msg.backup_media_ref = msg.backup_media_ref.clone();
-            }
-            if existing_msg.link_url.is_none() && msg.link_url.is_some() {
-                existing_msg.link_url = msg.link_url;
-                existing_msg.link_title = msg.link_title;
-                existing_msg.link_desc = msg.link_desc;
-                existing_msg.link_thumb = msg.link_thumb;
-                existing_msg.link_src = msg.link_src;
-                if !msg.text.is_empty()
-                    && !existing_msg.text.starts_with("[Đã thu hồi]")
-                    && existing_msg.text.trim() != "[Tin nhắn đã thu hồi]"
-                {
-                    existing_msg.text = msg.text;
+            if existing_msg.allows_media_restore() {
+                // Anti-recall: Retain sticker, link_url, link_thumb so user can still view recalled photos & media!
+                if existing_msg.sticker_id.is_none() && msg.sticker_id.is_some() {
+                    existing_msg.sticker_id = msg.sticker_id;
+                    existing_msg.sticker_cate_id = msg.sticker_cate_id;
+                    existing_msg.sticker_type = msg.sticker_type;
                 }
-            }
-            if existing_msg.kind == crate::message_model::MessageKind::Text
-                && msg.kind != crate::message_model::MessageKind::Text
-                && msg.kind != crate::message_model::MessageKind::Recall
-            {
-                existing_msg.kind = msg.kind;
+                if existing_msg.backup_media_ref.is_none() {
+                    existing_msg.backup_media_ref = msg.backup_media_ref.clone();
+                }
+                if existing_msg.link_url.is_none() && msg.link_url.is_some() {
+                    existing_msg.link_url = msg.link_url;
+                    existing_msg.link_title = msg.link_title;
+                    existing_msg.link_desc = msg.link_desc;
+                    existing_msg.link_thumb = msg.link_thumb;
+                    existing_msg.link_src = msg.link_src;
+                    if !msg.text.is_empty()
+                        && !existing_msg.text.starts_with("[Đã thu hồi]")
+                        && existing_msg.text.trim() != "[Tin nhắn đã thu hồi]"
+                    {
+                        existing_msg.text = msg.text;
+                    }
+                }
+                if existing_msg.kind == crate::message_model::MessageKind::Text
+                    && msg.kind != crate::message_model::MessageKind::Text
+                    && msg.kind != crate::message_model::MessageKind::Recall
+                {
+                    existing_msg.kind = msg.kind;
+                }
             }
             if existing_msg.history_source.is_none() && msg.history_source.is_some() {
                 existing_msg.history_source = msg.history_source;
@@ -6680,10 +6691,16 @@ pub(crate) fn build_recall_payload(
     if msg_id.is_empty() || msg_id.starts_with("out_") || msg_id.starts_with("local_") {
         anyhow::bail!("tin nhắn chưa có mã máy chủ");
     }
-    let backup_client_id = msg
-        .is_restored()
-        .then(|| client_message_id(msg))
-        .flatten();
+    let backup_client_id = if msg.is_restored() {
+        let archived = wire_identity(msg.wire_ref.client_id.as_ref());
+        let live = msg.client_message_id.trim();
+        if !live.is_empty() && live != "0" && archived.as_deref().is_some_and(|id| id != live) {
+            anyhow::bail!("Mã tin nhắn gốc không khớp mã hiện tại");
+        }
+        archived
+    } else {
+        None
+    };
     let cli_id = if let Some(id) = backup_client_id {
         id
     } else if !msg.client_message_id.trim().is_empty() && msg.client_message_id.trim() != "0"
@@ -6723,6 +6740,36 @@ pub(crate) fn build_recall_payload(
             ("cliMsgIdUndo", json!(cli_id)),
             ("imei", json!(imei)),
         ]))
+    }
+}
+
+#[cfg(test)]
+mod recall_payload_tests {
+    use super::*;
+
+    #[test]
+    fn restored_recall_rejects_conflicting_client_ids() {
+        let msg = ChatMessage {
+            id: "backup:1".into(),
+            client_message_id: "live-client".into(),
+            wire_ref: crate::message_model::WireMessageRef::from_raw(
+                &json!({"msgId": "server", "cliMsgId": "archived-client"}),
+            ),
+            ..Default::default()
+        };
+        assert!(build_recall_payload("thread", false, &msg, 1, "device").is_err());
+    }
+
+    #[test]
+    fn restored_recall_uses_live_client_id_when_archive_has_none() {
+        let msg = ChatMessage {
+            id: "backup:1".into(),
+            client_message_id: "live-client".into(),
+            wire_ref: crate::message_model::WireMessageRef::from_raw(&json!({"msgId": "server"})),
+            ..Default::default()
+        };
+        let payload = build_recall_payload("thread", false, &msg, 1, "device").unwrap();
+        assert_eq!(payload["cliMsgIdUndo"], "live-client");
     }
 }
 

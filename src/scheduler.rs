@@ -386,7 +386,14 @@ pub(crate) fn list_pending_scheduled_on(
     conn: &Connection,
     thread_id: Option<&str>,
 ) -> Result<Vec<ScheduledMessage>> {
-    init_scheduler_schema(conn)?;
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'scheduled_messages')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Ok(Vec::new());
+    }
     let mut out = Vec::new();
     if let Some(tid) = thread_id {
         let mut stmt = conn.prepare(

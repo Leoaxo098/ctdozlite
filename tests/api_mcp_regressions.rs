@@ -1,3 +1,4 @@
+use rusqlite::Connection;
 use serde_json::json;
 use std::fs;
 use std::path::PathBuf;
@@ -275,20 +276,14 @@ async fn dynamic_rest_and_mcp_track_account_switches_and_logout_isolation() {
 }
 
 #[tokio::test]
-async fn configured_profile_gate_only_applies_to_database_operations() {
+async fn send_uses_session_and_thread_validation_with_a_bound_history() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("history.db");
     let db = path.to_str().unwrap();
-    let mut history = MessageStore::open(db).unwrap();
-    history.ensure_profile_owner("owner-1").unwrap();
-    history
-        .upsert_thread(&StoredThread {
-            thread_id: "thread-1".into(),
-            name: "Owner thread".into(),
-            ..Default::default()
-        })
+    MessageStore::open(db)
+        .unwrap()
+        .ensure_profile_owner("owner-1")
         .unwrap();
-    drop(history);
     let session = Arc::new(Mutex::new(Session::new(false, false, false).unwrap()));
     let send_args = json!({"to_id": "thread-1", "text": "test message"});
     let (status, response) = handle_rest_request(
@@ -309,6 +304,38 @@ async fn configured_profile_gate_only_applies_to_database_operations() {
     let response = handle_mcp_request(&session, &send, db).await.unwrap();
     assert_eq!(response["result"]["isError"], true);
 
+    set_logged_in(&mut *session.lock().await, "other-1", "Another account");
+    let response = handle_mcp_request_bound(&session, &send, db, &Some("other-thread".into()))
+        .await
+        .unwrap();
+    assert_eq!(response["result"]["isError"], true);
+    assert!(response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("wrong_thread"));
+}
+
+#[tokio::test]
+async fn configured_history_requires_its_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.db");
+    let db = path.to_str().unwrap();
+    let mut history = MessageStore::open(db).unwrap();
+    history.ensure_profile_owner("owner-1").unwrap();
+    history
+        .upsert_thread(&StoredThread {
+            thread_id: "thread-1".into(),
+            name: "Owner thread".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let journal_mode: String = history
+        .conn
+        .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(journal_mode, "delete");
+    drop(history);
+    let session = Arc::new(Mutex::new(Session::new(false, false, false).unwrap()));
     for path in [
         "/api/v1/status",
         "/api/v1/threads",
@@ -327,24 +354,79 @@ async fn configured_profile_gate_only_applies_to_database_operations() {
     });
     let response = handle_mcp_request(&session, &read, db).await.unwrap();
     assert_eq!(response["error"]["code"], -32000);
-    let (status, _) =
+    let (status, response) =
         handle_rest_request(&session, "POST", "/api/v1/mcp", &read.to_string(), db).await;
     assert_eq!(status, 403);
+    assert_eq!(response["jsonrpc"], "2.0");
+    assert_eq!(response["id"], 2);
+    assert_eq!(response["error"]["code"], -32000);
 
     set_logged_in(&mut *session.lock().await, "other-1", "Another account");
-    let response = handle_mcp_request_bound(&session, &send, db, &Some("other-thread".into()))
-        .await
-        .unwrap();
-    assert_eq!(response["result"]["isError"], true);
-    assert!(response["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("wrong_thread"));
     let response = handle_mcp_request(&session, &read, db).await.unwrap();
     assert_eq!(response["error"]["code"], -32000);
+
+    let journal_mode: String = Connection::open(db)
+        .unwrap()
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .unwrap();
+    assert_eq!(journal_mode, "delete");
 
     set_logged_in(&mut *session.lock().await, "owner-1", "Profile owner");
     let (status, response) = handle_rest_request(&session, "GET", "/api/v1/status", "", db).await;
     assert_eq!(status, 200);
     assert_eq!(response["threads_in_db"], 1);
+    let journal_mode: String = Connection::open(db)
+        .unwrap()
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .unwrap();
+    assert_eq!(journal_mode, "wal");
+}
+
+#[tokio::test]
+async fn configured_scheduled_database_open_failure_is_operational() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = Arc::new(Mutex::new(Session::new(false, false, false).unwrap()));
+    let (status, response) = handle_rest_request(
+        &session,
+        "GET",
+        "/api/v1/scheduled",
+        "",
+        dir.path().to_str().unwrap(),
+    )
+    .await;
+    assert_eq!(status, 500);
+    assert_eq!(response["ok"], false);
+    assert!(response["error"].as_str().unwrap().contains("database"));
+}
+
+#[tokio::test]
+async fn scheduled_reads_leave_schema_uninitialized() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.db");
+    let db = path.to_str().unwrap();
+    assert!(zalo_rust::scheduler::list_pending_scheduled(db, None)
+        .unwrap()
+        .is_empty());
+
+    let session = Arc::new(Mutex::new(Session::new(false, false, false).unwrap()));
+    let (status, response) = handle_rest_request(
+        &session,
+        "GET",
+        "/api/v1/scheduled?thread_id=thread-1",
+        "",
+        db,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(response["scheduled"], json!([]));
+
+    let scheduled_table_exists: bool = Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'scheduled_messages')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!scheduled_table_exists);
 }

@@ -123,13 +123,11 @@ impl std::fmt::Display for ProfileAccessDenied {
 impl std::error::Error for ProfileAccessDenied {}
 
 fn check_configured_history_owner(conn: &Connection, uin: &str) -> Result<()> {
-    let has_owner_table: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'profile_owner')",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|_| ProfileAccessDenied)?;
+    let has_owner_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'profile_owner')",
+        [],
+        |row| row.get(0),
+    )?;
     if has_owner_table {
         let owner: Option<String> = conn
             .query_row(
@@ -137,8 +135,7 @@ fn check_configured_history_owner(conn: &Connection, uin: &str) -> Result<()> {
                 [],
                 |row| row.get(0),
             )
-            .optional()
-            .map_err(|_| ProfileAccessDenied)?;
+            .optional()?;
         if owner
             .as_deref()
             .is_some_and(|owner| uin.is_empty() || owner != uin)
@@ -174,26 +171,18 @@ async fn with_history<T: Send + 'static>(
         } else {
             store::db_path_for_account(&uin)
         };
-        let mut store = MessageStore::open_no_migrate(&path).map_err(|error| {
+        let mut store = MessageStore::open_no_migrate_checked(&path, |conn| {
             if configured {
-                ProfileAccessDenied.into()
-            } else {
-                error
+                let tx = conn.unchecked_transaction()?;
+                check_configured_history_owner(&tx, &uin)?;
+                tx.commit()?;
             }
+            Ok(())
         })?;
         if matches!(
             access,
             HistoryAccess::ReadMessages | HistoryAccess::WriteMessages
         ) {
-            // Schema setup can write, so check the opened database before migrating it.
-            if configured {
-                let tx = store
-                    .conn
-                    .unchecked_transaction()
-                    .map_err(|_| ProfileAccessDenied)?;
-                check_configured_history_owner(&tx, &uin)?;
-                tx.commit()?;
-            }
             store.ensure_schema()?;
         }
         // The owned connection rolls back on error before it leaves this closure.
@@ -1106,9 +1095,7 @@ pub async fn handle_rest_request(
         }
         ("POST", "/api/v1/mcp") => match serde_json::from_str::<Value>(body) {
             Ok(req) => match handle_mcp_request(session, &req, db_path).await {
-                Some(resp) if resp["error"]["code"] == PROFILE_ACCESS_RPC_CODE => {
-                    (403, json!({ "error": PROFILE_ACCESS_ERROR }))
-                }
+                Some(resp) if resp["error"]["code"] == PROFILE_ACCESS_RPC_CODE => (403, resp),
                 Some(resp) => (200, resp),
                 None => (202, json!({ "ok": true })),
             },

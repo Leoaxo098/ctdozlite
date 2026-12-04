@@ -583,6 +583,33 @@ fn archive_import_stores_matched_jxl_with_its_message() {
 }
 
 #[test]
+fn saved_photo_uses_original_url_match_even_when_thumbnail_is_larger() {
+    let original_url = "https://example.test/original";
+    let thumb_url = "https://example.test/thumbnail";
+    let original_path = format!(
+        "303/101_303_202_{}.jpg",
+        zalo_rust::crypto::md5_hex(original_url)
+    );
+    let thumb_path = format!(
+        "303/101_303_202_{}.jxl",
+        zalo_rust::crypto::md5_hex(thumb_url)
+    );
+    let record = serde_json::json!({"msgId":"m1","cliMsgId":"101","toUid":"202","fromUid":"0","serverTime":1,"msgType":2,"message":{"oriUrl":original_url,"thumbUrl":thumb_url}}).to_string();
+    let original = b"original";
+    let tar = archive(&[
+        ("303/303_zthread.zdb", b"{\"userId\":\"202\"}\n"),
+        ("303/303_zmessage.zdb", record.as_bytes()),
+        (&original_path, original),
+        (&thumb_path, include_bytes!("fixtures/3x3_srgb_lossy.jxl")),
+    ]);
+    let mut store = zalo_rust::store::MessageStore::open(":memory:").unwrap();
+    zalo_rust::backup::import_tar_records(std::io::Cursor::new(tar), &mut store, "303").unwrap();
+    let mut saved = Vec::new();
+    zalo_rust::backup::copy_backup_media(&store, "m1", &mut saved).unwrap();
+    assert_eq!(saved, original);
+}
+
+#[test]
 fn oversized_photo_keeps_original_and_stores_a_bounded_preview() {
     use std::io::Read;
 
@@ -939,6 +966,7 @@ fn desktop_photo_variant_seven_is_renderable_as_a_photo() {
 
 #[test]
 fn cancellation_after_message_writes_rolls_back_everything() {
+    use std::cell::Cell;
     use std::sync::atomic::{AtomicBool, Ordering};
     let uin = "0123456789abcdef0123456789abcdef";
     let tar=archive(&[("303/ZaloDownloads/database/303_zthread.zdb", br#"{"userId":"202","isGroup":false}
@@ -956,6 +984,7 @@ fn cancellation_after_message_writes_rolls_back_everything() {
     buf.truncate(len);
     let mut store = zalo_rust::store::MessageStore::open(":memory:").unwrap();
     let cancel = AtomicBool::new(false);
+    let media_phase_reached = Cell::new(false);
     let result = zalo_rust::backup::import_encrypted_backup_with_progress(
         std::io::Cursor::new(buf),
         uin,
@@ -963,12 +992,14 @@ fn cancellation_after_message_writes_rolls_back_everything() {
         &mut store,
         &cancel,
         &|phase| {
-            if phase.contains("khôi phục") {
-                cancel.store(true, Ordering::Relaxed)
+            if phase == "Đang khôi phục tệp và hình ảnh…" {
+                media_phase_reached.set(true);
+                cancel.store(true, Ordering::Relaxed);
             }
         },
     );
-    assert!(result.is_err());
+    assert!(media_phase_reached.get());
+    assert_eq!(result.unwrap_err().to_string(), "Đã dừng nhập bản sao lưu");
     assert!(store.all_threads().unwrap().is_empty());
     assert!(store.messages_for("202", 1).unwrap().is_empty());
     assert!(!store.profile_is_bound().unwrap());

@@ -179,7 +179,7 @@ pub struct StoredThread {
 pub const VANISH_TOMBSTONE_JSON: &str = r#"{"vanished":true}"#;
 
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 pub struct MessageStore {
     pub conn: Connection,
@@ -216,12 +216,24 @@ impl MessageStore {
     /// Dùng cho lookup nền (vd. watch keyword khi match tin mới): DB cũ thiếu
     /// bảng → các hàm đọc trả rỗng thay vì chờ `ALTER TABLE`.
     pub fn open_no_migrate(path: &str) -> Result<Self> {
+        Self::open_no_migrate_checked(path, |_| Ok(()))
+    }
+
+    /// Open and authorize the same connection before applying journal settings.
+    ///
+    /// # Errors
+    /// Returns the connection, authorization, or schema version error.
+    pub(crate) fn open_no_migrate_checked(
+        path: &str,
+        check: impl FnOnce(&Connection) -> Result<()>,
+    ) -> Result<Self> {
         let conn = if path == ":memory:" {
             Connection::open_in_memory()?
         } else {
             Connection::open(path)?
         };
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        check(&conn)?;
         Self::supported_schema_version(&conn)?;
         Self::configure_connection(&conn);
         Ok(Self {
@@ -351,12 +363,16 @@ impl MessageStore {
                 )?;
             }
             if version < 6 {
+                conn.execute_batch("ALTER TABLE backup_media ADD COLUMN preview_data BLOB;")?;
+            }
+            if version < 7 {
                 conn.execute_batch(
-                    r#"ALTER TABLE backup_media ADD COLUMN preview_data BLOB;
+                    r#"DROP TRIGGER IF EXISTS clear_inactive_backup_media;
                      CREATE TRIGGER clear_inactive_backup_media
-                     AFTER UPDATE OF raw_json ON messages
+                     AFTER UPDATE OF raw_json, msg_type, text ON messages
                      WHEN NEW.raw_json = '{"vanished":true}'
-                       OR (NEW.is_outgoing = 1 AND TRIM(NEW.text) = '[Tin nhắn đã thu hồi]')
+                        OR (NEW.is_outgoing = 1 AND (NEW.msg_type IN ('chat.undo', 'undo')
+                            OR TRIM(NEW.text) = '[Tin nhắn đã thu hồi]'))
                      BEGIN
                          DELETE FROM backup_media WHERE msg_id = NEW.msg_id;
                      END;"#,
@@ -364,7 +380,8 @@ impl MessageStore {
                 conn.execute(
                     "DELETE FROM backup_media WHERE msg_id IN
                          (SELECT msg_id FROM messages WHERE raw_json = ?1
-                             OR (is_outgoing = 1 AND TRIM(text) = '[Tin nhắn đã thu hồi]'))",
+                             OR (is_outgoing = 1 AND (msg_type IN ('chat.undo', 'undo')
+                                 OR TRIM(text) = '[Tin nhắn đã thu hồi]')))",
                     [VANISH_TOMBSTONE_JSON],
                 )?;
                 conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -1659,7 +1676,12 @@ impl MessageStore {
                                       ELSE ?1 END
                              ELSE ?1
                          END,
-                         msg_type = ?2,
+                         msg_type = CASE
+                             WHEN ?2 = 'chat.text' AND json_valid(raw_json) THEN
+                                 CASE WHEN json_type(raw_json, '$.backup_wire') = 'object'
+                                      THEN msg_type ELSE ?2 END
+                             ELSE ?2
+                         END,
                          text = CASE
                              WHEN TRIM(?4) LIKE '[Đã thu hồi]%' THEN
                                  CASE
@@ -2609,14 +2631,16 @@ impl MessageStore {
                     cm.wire_ref = crate::message_model::WireMessageRef::from_raw(&wire);
                     cm.backup_local_id = Some(cm.id.clone());
                 }
-                let has_backup_media: bool = self.conn.query_row(
+                let outgoing_recalled = cm.is_outgoing
+                    && (matches!(sm.msg_type.as_str(), "chat.undo" | "undo")
+                        || cm.text.trim() == "[Tin nhắn đã thu hồi]");
+                if outgoing_recalled {
+                    crate::chat::apply_recall_merge(&mut cm, "[Tin nhắn đã thu hồi]");
+                } else if self.conn.query_row(
                     "SELECT EXISTS(SELECT 1 FROM backup_media WHERE msg_id = ?1)",
                     [&cm.id],
-                    |r| r.get(0),
-                )?;
-                if has_backup_media
-                    && !(cm.is_outgoing && cm.text == "[Tin nhắn đã thu hồi]")
-                {
+                    |r| r.get::<_, bool>(0),
+                )? {
                     cm.backup_media_ref = Some(format!("backup-media:{}", cm.id));
                 }
                 if let Some(existing) = t.messages.iter_mut().find(|existing| {
@@ -2655,7 +2679,8 @@ impl MessageStore {
                     {
                         existing.kind = cm.kind;
                     }
-                    if !cm.id.is_empty() && existing.storage_message_id() == cm.id {
+                    let exact_storage_id = !cm.id.is_empty() && existing.storage_message_id() == cm.id;
+                    if exact_storage_id {
                         if existing.wire_ref == Default::default() {
                             existing.wire_ref = cm.wire_ref.clone();
                         }
@@ -2663,9 +2688,9 @@ impl MessageStore {
                             existing.backup_local_id = cm.backup_local_id.clone();
                         }
                     }
-                    if existing.backup_media_ref.is_none()
-                        && !crate::chat::is_vanished_message(existing)
-                        && !(existing.is_outgoing && existing.text == "[Tin nhắn đã thu hồi]")
+                    if exact_storage_id
+                        && existing.backup_media_ref.is_none()
+                        && existing.allows_media_restore()
                     {
                         existing.backup_media_ref = cm.backup_media_ref.clone();
                     }
@@ -2780,6 +2805,24 @@ impl From<&ChatMessage> for StoredMessage {
             match m.kind {
                 crate::message_model::MessageKind::Action => "chat.list.action".to_string(),
                 crate::message_model::MessageKind::WebContent => "chat.webcontent".to_string(),
+                kind if m.is_restored() => {
+                    use crate::message_model::MessageKind;
+                    match kind {
+                        MessageKind::Photo => "chat.photo",
+                        MessageKind::Video => "chat.video",
+                        MessageKind::Voice => "chat.voice",
+                        MessageKind::Sticker => "chat.sticker",
+                        MessageKind::File => "chat.file",
+                        MessageKind::Link => "chat.recommended",
+                        MessageKind::Location => "chat.location",
+                        MessageKind::Contact => "chat.contact",
+                        MessageKind::Gif => "chat.gif",
+                        MessageKind::Recall => "chat.undo",
+                        MessageKind::System => "chat.system",
+                        MessageKind::Delete => "chat.delete",
+                        _ => "chat.text",
+                    }.to_string()
+                }
                 _ => "chat.text".to_string(),
             }
         };

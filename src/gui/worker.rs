@@ -4687,10 +4687,19 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
-                                let local_only = !msg.is_restored()
-                                    && (msg.id.is_empty()
+                                let is_restored = msg.is_restored();
+                                let restored_without_server_id =
+                                    is_restored && msg.action_message_id().is_err();
+                                let local_only = if is_restored {
+                                    restored_without_server_id
+                                } else {
+                                    msg.id.is_empty()
                                         || msg.id.starts_with("out_")
-                                        || msg.id.starts_with("local_"));
+                                        || msg.id.starts_with("local_")
+                                };
+                                if restored_without_server_id && !session_matches_active(&s) {
+                                    return;
+                                }
                                 let res: anyhow::Result<serde_json::Value> = if local_only {
                                     Ok(serde_json::json!({}))
                                 } else {
@@ -4703,20 +4712,30 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         let db_path = crate::store::db_path_for_account(uin);
                                         let (tid, mid, ts) =
                                             (to_id.clone(), msg.storage_message_id().to_owned(), msg.ts);
-                                        let _ = tokio::task::spawn_blocking(move || {
-                                            if let Ok(mut store) =
-                                                crate::store::MessageStore::open(&db_path)
-                                            {
-                                                let _ = store.delete_message(&tid, &mid, ts);
-                                            }
+                                        let deleted = tokio::task::spawn_blocking(move || {
+                                            anyhow::ensure!(
+                                                !restored_without_server_id || !mid.trim().is_empty(),
+                                                "Thiếu mã cục bộ của tin nhắn đã khôi phục"
+                                            );
+                                            let mut store = crate::store::MessageStore::open(&db_path)?;
+                                            store.delete_message(&tid, &mid, ts)
                                         })
                                         .await;
                                         if session_matches_active(&s) {
-                                            let _ = gui_tx_clone.send(GuiEvent::MessageDeleted {
-                                                thread_id: to_id,
-                                                msg_id: if msg.id.is_empty() { msg.storage_message_id().to_owned() } else { msg.id },
-                                                ts: msg.ts,
-                                            });
+                                            let event = if restored_without_server_id && !matches!(deleted, Ok(Ok(()))) {
+                                                GuiEvent::StatusUpdate("Không thể xóa tin nhắn đã khôi phục khỏi dữ liệu cục bộ".into())
+                                            } else {
+                                                GuiEvent::MessageDeleted {
+                                                    thread_id: to_id,
+                                                    msg_id: if restored_without_server_id || msg.id.is_empty() {
+                                                        msg.storage_message_id().to_owned()
+                                                    } else {
+                                                        msg.id
+                                                    },
+                                                    ts: msg.ts,
+                                                }
+                                            };
+                                            let _ = gui_tx_clone.send(event);
                                         }
                                     }
                                     Ok(resp) => {
@@ -5071,22 +5090,23 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let ctx = egui_ctx.clone();
                             let admission = backup_image_sem.clone();
                             tokio::spawn(async move {
-                                let mut image = None;
-                                if scope.is_current() {
-                                    if let Ok(permit) = admission.acquire_owned().await {
-                                        let task_scope = scope.clone();
-                                        let max_dim = ctx.input(|i| i.max_texture_side)
-                                            .min(target_decode_max_dim(&key) as usize) as u32;
-                                        image = tokio::task::spawn_blocking(move || {
-                                            if !task_scope.is_current() {
-                                                return None;
-                                            }
-                                            let image = load_backup_image(&task_scope.account_id, &media_id, max_dim).ok()?;
-                                            Some((image, permit))
-                                        }).await.unwrap_or_default();
-                                    }
-                                }
-                                let _ = tx.send(GuiEvent::BackupImageFetched { scope, key, image });
+                                let result = if !scope.is_current() {
+                                    Err(BackupImageError::Stale)
+                                } else if let Ok(permit) = admission.acquire_owned().await {
+                                    let task_scope = scope.clone();
+                                    let max_dim = ctx.input(|i| i.max_texture_side)
+                                        .min(target_decode_max_dim(&key) as usize) as u32;
+                                    tokio::task::spawn_blocking(move || {
+                                        if !task_scope.is_current() {
+                                            return Err(BackupImageError::Stale);
+                                        }
+                                        let image = load_backup_image(&task_scope.account_id, &media_id, max_dim)?;
+                                        Ok((image, permit))
+                                    }).await.unwrap_or(Err(BackupImageError::Transient))
+                                } else {
+                                    Err(BackupImageError::Transient)
+                                };
+                                let _ = tx.send(GuiEvent::BackupImageFetched { scope, key, result });
                                 ctx.request_repaint();
                             });
                         }
@@ -7378,20 +7398,37 @@ mod streaming_download_tests {
     }
 }
 
-fn load_backup_image(account: &str, media_id: &str, max_dim: u32) -> anyhow::Result<egui::ColorImage> {
+fn load_backup_image(
+    account: &str,
+    media_id: &str,
+    max_dim: u32,
+) -> Result<egui::ColorImage, BackupImageError> {
     const MAX_FILE_BYTES: i64 = crate::backup::MAX_BACKUP_PREVIEW_BYTES as i64;
-    anyhow::ensure!(max_dim > 0, "Kích thước ảnh xem trước không được hỗ trợ");
+    if max_dim == 0 {
+        return Err(BackupImageError::Transient);
+    }
     let bytes: Vec<u8> = {
-        let store = crate::store::MessageStore::open_for_backup_account(account)?;
-        store.conn.query_row(
-            "SELECT coalesce(preview_data, data) FROM backup_media WHERE msg_id=?1 AND
-             ((preview_data IS NOT NULL AND length(preview_data)<=?2)
-             OR (preview_data IS NULL AND length(data)<=?2))",
-            rusqlite::params![media_id, MAX_FILE_BYTES],
-            |row| row.get(0),
-        )?
+        let store = crate::store::MessageStore::open_for_backup_account(account)
+            .map_err(|_| BackupImageError::Transient)?;
+        store
+            .conn
+            .query_row(
+                "SELECT CASE WHEN preview_data IS NOT NULL THEN
+                     CASE WHEN length(preview_data)<=?2 THEN preview_data END
+                 WHEN length(data)<=?2 THEN data END
+                 FROM backup_media WHERE msg_id=?1",
+                rusqlite::params![media_id, MAX_FILE_BYTES],
+                |row| row.get::<_, Option<Vec<u8>>>(0),
+            )
+            .map_err(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => BackupImageError::Permanent,
+                _ => BackupImageError::Transient,
+            })?
+            .ok_or(BackupImageError::Permanent)?
     };
-    let mut image = image::DynamicImage::ImageRgba8(crate::backup::decode_backup_image(&bytes)?);
+    let rgba = crate::backup::decode_backup_image(&bytes)
+        .map_err(|_| BackupImageError::Permanent)?;
+    let mut image = image::DynamicImage::ImageRgba8(rgba);
     if image.width() > max_dim || image.height() > max_dim {
         image = image.thumbnail(max_dim, max_dim);
     }

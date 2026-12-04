@@ -823,34 +823,49 @@ fn import_tar_records_inner<R: Read + Seek>(
                         |r| r.get(0),
                     )?;
                     if !already && !assigned_media_ids.contains(&message.msg_id) {
+                        let is_photo = message.msg_type == "chat.photo";
                         let items = desktop_media_prefix(&record, account_id)
                             .and_then(|prefix| assets.get(&prefix))
                             .into_iter()
                             .flatten()
-                            .filter(|asset| {
+                            .filter_map(|asset| {
                                 let cache_group =
                                     asset.name.splitn(4, '_').nth(2).is_some_and(|part| {
                                         part.starts_with('g') || part.starts_with('G')
                                     });
-                                cache_group == thread.is_group
-                                    && desktop_media_matches(&record, account_id, &asset.name)
+                                if cache_group != thread.is_group {
+                                    return None;
+                                }
+                                desktop_media_role(&record, account_id, &asset.name)
+                                    .map(|role| (role, asset))
                             });
-                        let by_size_and_path = |left: &&BackupAsset, right: &&BackupAsset| {
-                            (left.size, &left.path).cmp(&(right.size, &right.path))
+                        let by_role_size_and_path = |(left_role, left): &(
+                            DesktopMediaRole,
+                            &BackupAsset,
+                        ),
+                                                     (right_role, right): &(
+                            DesktopMediaRole,
+                            &BackupAsset,
+                        )| {
+                            (is_photo.then_some(left_role), left.size, &left.path).cmp(&(
+                                is_photo.then_some(right_role),
+                                right.size,
+                                &right.path,
+                            ))
                         };
-                        if let Some(original) = items.clone().max_by(by_size_and_path) {
-                            let preview = if message.msg_type == "chat.photo"
-                                && original.size > MAX_BACKUP_PREVIEW_BYTES
-                            {
+                        if let Some((_, original)) = items.clone().max_by(by_role_size_and_path) {
+                            let preview = if is_photo {
                                 items
-                                    .filter(|asset| {
+                                    .filter(|(_, asset)| {
                                         asset.size <= MAX_BACKUP_PREVIEW_BYTES
                                             && matches!(
                                                 asset.extension.as_str(),
                                                 "jxl" | "jpg" | "jpeg" | "png" | "webp" | "gif"
                                             )
                                     })
-                                    .max_by(by_size_and_path)
+                                    .max_by(by_role_size_and_path)
+                                    .map(|(_, asset)| asset)
+                                    .filter(|asset| asset.path != original.path)
                             } else {
                                 None
                             };
@@ -1123,6 +1138,23 @@ fn desktop_media_prefix(record: &serde_json::Value, account_id: &str) -> Option<
 
 /// Match a Desktop cache filename to the message identity and one of its media URLs.
 pub fn desktop_media_matches(record: &serde_json::Value, account_id: &str, filename: &str) -> bool {
+    desktop_media_role(record, account_id, filename).is_some()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DesktopMediaRole {
+    Thumbnail,
+    Link,
+    Normal,
+    Hd,
+    Original,
+}
+
+fn desktop_media_role(
+    record: &serde_json::Value,
+    account_id: &str,
+    filename: &str,
+) -> Option<DesktopMediaRole> {
     use serde_json::Value;
     let identity = |key: &str| match record.get(key) {
         Some(Value::String(v)) => Some(v.clone()),
@@ -1132,7 +1164,7 @@ pub fn desktop_media_matches(record: &serde_json::Value, account_id: &str, filen
     let (Some(client), Some(mut sender), Some(mut thread)) =
         (identity("cliMsgId"), identity("fromUid"), identity("toUid"))
     else {
-        return false;
+        return None;
     };
     if sender == "0" {
         sender = account_id.to_owned();
@@ -1144,11 +1176,9 @@ pub fn desktop_media_matches(record: &serde_json::Value, account_id: &str, filen
         .iter()
         .any(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()))
     {
-        return false;
+        return None;
     }
-    let Some(thread) = numeric_thread_id(&thread) else {
-        return false;
-    };
+    let thread = numeric_thread_id(&thread)?;
     let variants = [
         thread.to_owned(),
         format!("g{thread}"),
@@ -1162,15 +1192,19 @@ pub fn desktop_media_matches(record: &serde_json::Value, account_id: &str, filen
                     && ext.len() <= 12
                     && ext.bytes().all(|b| b.is_ascii_alphanumeric())
                 {
-                    return true;
+                    return Some(DesktopMediaRole::Original);
                 }
             }
         }
     }
-    let Some(message) = record.get("message").and_then(Value::as_object) else {
-        return false;
-    };
-    for field in ["oriUrl", "hdUrl", "normalUrl", "thumbUrl", "href"] {
+    let message = record.get("message")?.as_object()?;
+    for (field, role) in [
+        ("oriUrl", DesktopMediaRole::Original),
+        ("hdUrl", DesktopMediaRole::Hd),
+        ("normalUrl", DesktopMediaRole::Normal),
+        ("href", DesktopMediaRole::Link),
+        ("thumbUrl", DesktopMediaRole::Thumbnail),
+    ] {
         let Some(url) = message.get(field).and_then(Value::as_str) else {
             continue;
         };
@@ -1197,12 +1231,12 @@ pub fn desktop_media_matches(record: &serde_json::Value, account_id: &str, filen
                         | "aac"
                         | "mp3"
                 ) {
-                    return true;
+                    return Some(role);
                 }
             }
         }
     }
-    false
+    None
 }
 
 /// Decode a bounded backup image, including JPEG XL, to RGBA pixels.

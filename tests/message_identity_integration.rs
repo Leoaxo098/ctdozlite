@@ -114,13 +114,33 @@ fn restored_row_does_not_merge_across_conflicting_wire_server_ids() {
 fn merging_restored_media_does_not_revive_a_recalled_outgoing_message() {
     let mut recalled = message("backup-server", "");
     recalled.text = "[Tin nhắn đã thu hồi]".into();
+    let mut backup = restored("backup:local", "42");
+    backup.sticker_id = Some(1);
+    backup.link_url = Some("https://example.invalid/photo".into());
+    backup.kind = zalo_rust::message_model::MessageKind::Sticker;
     let mut target = thread(vec![recalled]);
-    merge_thread_into(
-        &mut target,
-        thread(vec![restored("backup:local", "42")]),
-        false,
-    );
-    assert!(target.messages[0].backup_media_ref.is_none());
+    merge_thread_into(&mut target, thread(vec![backup]), false);
+    let recalled = &target.messages[0];
+    assert!(recalled.backup_media_ref.is_none());
+    assert!(recalled.sticker_id.is_none());
+    assert!(recalled.link_url.is_none());
+    assert_eq!(recalled.kind, zalo_rust::message_model::MessageKind::Text);
+}
+
+#[test]
+fn merging_restored_media_does_not_revive_a_vanished_message() {
+    let mut vanished = message("backup-server", "");
+    zalo_rust::chat::apply_vanish_expiry(&mut vanished);
+    let mut backup = restored("backup:local", "42");
+    backup.sticker_id = Some(1);
+    backup.link_url = Some("https://example.invalid/photo".into());
+    let mut target = thread(vec![vanished]);
+    merge_thread_into(&mut target, thread(vec![backup]), false);
+    let vanished = &target.messages[0];
+    assert!(zalo_rust::chat::is_vanished_message(vanished));
+    assert!(vanished.backup_media_ref.is_none());
+    assert!(vanished.sticker_id.is_none());
+    assert!(vanished.link_url.is_none());
 }
 
 #[test]

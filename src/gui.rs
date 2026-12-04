@@ -726,6 +726,13 @@ struct PendingTextureUpload {
     backup: Option<(std::sync::Arc<BackupMediaScope>, tokio::sync::OwnedSemaphorePermit)>,
 }
 
+/// Classifies a restored image fetch for the UI's existing retry policy.
+pub enum BackupImageError {
+    Stale,
+    Transient,
+    Permanent,
+}
+
 pub enum GuiEvent {
     /// Terminal response for a Settings authorization action.
     NotificationAuthorization {
@@ -814,7 +821,7 @@ pub enum GuiEvent {
     BackupImageFetched {
         scope: std::sync::Arc<BackupMediaScope>,
         key: String,
-        image: Option<(egui::ColorImage, tokio::sync::OwnedSemaphorePermit)>,
+        result: Result<(egui::ColorImage, tokio::sync::OwnedSemaphorePermit), BackupImageError>,
     },
     ZInstantCardLoaded {
         msg_id: String,
@@ -5629,7 +5636,7 @@ impl ZaloGuiApp {
                         ctx.request_repaint();
                     }
                 }
-                GuiEvent::BackupImageFetched { scope, key, image } => {
+                GuiEvent::BackupImageFetched { scope, key, result } => {
                     // The generation is part of the key, so this only releases the originating request.
                     if !scope.is_current() {
                         self.loading_stickers.remove(&key);
@@ -5638,21 +5645,37 @@ impl ZaloGuiApp {
                     if !self.loading_stickers.contains(&key) {
                         continue;
                     }
-                    if let Some((image, permit)) = image {
-                        self.failed_stickers.remove(&key);
-                        push_pending_texture_upload(
-                            &mut self.pending_texture_uploads,
-                            key,
-                            PendingTextureUpload { image, backup: Some((scope, permit)) },
-                        );
-                    } else {
-                        handle_sticker_fetch_failure_ex(
-                            &mut self.loading_stickers,
-                            &mut self.failed_stickers,
-                            &key,
-                            std::time::Instant::now(),
-                            true,
-                        );
+                    match result {
+                        Ok((image, permit)) => {
+                            self.failed_stickers.remove(&key);
+                            push_pending_texture_upload(
+                                &mut self.pending_texture_uploads,
+                                key,
+                                PendingTextureUpload { image, backup: Some((scope, permit)) },
+                            );
+                        }
+                        Err(BackupImageError::Stale) => {
+                            self.loading_stickers.remove(&key);
+                        }
+                        Err(BackupImageError::Transient) => {
+                            record_sticker_fetch_failure(
+                                &mut self.failed_stickers,
+                                &key,
+                                std::time::Instant::now(),
+                            );
+                            if !is_sticker_fetch_exhausted(&self.failed_stickers, &key) {
+                                ctx.request_repaint_after(STICKER_RETRY_COOLDOWN);
+                            }
+                        }
+                        Err(BackupImageError::Permanent) => {
+                            handle_sticker_fetch_failure_ex(
+                                &mut self.loading_stickers,
+                                &mut self.failed_stickers,
+                                &key,
+                                std::time::Instant::now(),
+                                true,
+                            );
+                        }
                     }
                 }
                 GuiEvent::ZInstantCardLoaded { msg_id, card } => {

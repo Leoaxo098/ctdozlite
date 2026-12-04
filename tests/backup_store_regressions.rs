@@ -63,6 +63,10 @@ fn hydration_restores_wire_identity_only_when_the_local_id_matches() {
         let mut restored = message("restored", "thread-a");
         restored.raw_json = r#"{"backup_wire":{"msgId":"restored","cliMsgId":"client-id"}}"#.into();
         store.upsert_message(&restored).unwrap();
+        store.conn.execute(
+            "INSERT INTO backup_media (msg_id, data, extension) VALUES ('restored', X'01', 'pdf')",
+            [],
+        ).unwrap();
         let mut threads = vec![Thread {
             id: "thread-a".into(),
             messages: vec![ChatMessage {
@@ -77,6 +81,10 @@ fn hydration_restores_wire_identity_only_when_the_local_id_matches() {
         assert_eq!(threads[0].messages.len(), 1);
         assert_eq!(
             threads[0].messages[0].wire_ref.client_id.is_some(),
+            should_restore
+        );
+        assert_eq!(
+            threads[0].messages[0].backup_media_ref.is_some(),
             should_restore
         );
     }
@@ -115,11 +123,15 @@ fn expiring_restored_media_removes_only_the_tombstoned_attachment() {
         }],
     )
     .unwrap();
-    let retained: String = store
+    let retained = store
         .conn
-        .query_row("SELECT msg_id FROM backup_media", [], |row| row.get(0))
+        .prepare("SELECT msg_id FROM backup_media")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
-    assert_eq!(retained, "active");
+    assert_eq!(retained, ["active"]);
     let mut threads = vec![cached];
     store.hydrate_threads(&mut threads, 10).unwrap();
     let expiring = threads[0]
@@ -154,7 +166,7 @@ fn opening_a_newer_database_leaves_its_journal_mode_unchanged() {
 }
 
 #[test]
-fn migrating_v5_keeps_original_attachments() {
+fn migrating_v5_keeps_active_attachments_and_removes_recalled_ones() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("v5.db");
     let name = path.to_str().unwrap();
@@ -162,10 +174,16 @@ fn migrating_v5_keeps_original_attachments() {
     store
         .upsert_message(&message("restored", "thread-a"))
         .unwrap();
+    let mut recalled = message("recalled", "thread-a");
+    recalled.is_outgoing = true;
+    recalled.msg_type = "chat.undo".into();
+    recalled.text = "Legacy recall text".into();
+    store.upsert_message(&recalled).unwrap();
     store
         .conn
         .execute_batch(
-            "INSERT INTO backup_media (msg_id, data, extension) VALUES ('restored', X'01', 'jpg');
+            "INSERT INTO backup_media (msg_id, data, extension)
+                 VALUES ('restored', X'01', 'jpg'), ('recalled', X'02', 'jpg');
          DROP TRIGGER clear_inactive_backup_media;
          ALTER TABLE backup_media DROP COLUMN preview_data;
          PRAGMA user_version = 5;",
@@ -183,4 +201,46 @@ fn migrating_v5_keeps_original_attachments() {
         .unwrap();
     assert_eq!(original, [1]);
     assert!(preview.is_none());
+    let recalled: bool = store
+        .conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM backup_media WHERE msg_id = 'recalled')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!recalled);
+}
+
+#[test]
+fn persisting_restored_file_keeps_its_kind_even_with_a_generic_snapshot() {
+    use zalo_rust::message_model::MessageKind;
+
+    let mut store = MessageStore::open(":memory:").unwrap();
+    let mut thread = Thread {
+        id: "thread-a".into(),
+        messages: vec![ChatMessage {
+            id: "restored".into(),
+            text: "Restored file".into(),
+            ts: 1_793_425_680_000,
+            backup_local_id: Some("restored".into()),
+            kind: MessageKind::File,
+            wire_ref: zalo_rust::message_model::WireMessageRef::from_raw(
+                &serde_json::json!({"msgId": "restored"}),
+            ),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    persist_threads(&mut store, std::slice::from_ref(&thread)).unwrap();
+    assert_eq!(
+        store.messages_for("thread-a", 1).unwrap()[0].msg_type,
+        "chat.file"
+    );
+    thread.messages[0].kind = MessageKind::Text;
+    persist_threads(&mut store, &[thread]).unwrap();
+    assert_eq!(
+        store.messages_for("thread-a", 1).unwrap()[0].msg_type,
+        "chat.file"
+    );
 }
