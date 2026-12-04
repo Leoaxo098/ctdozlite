@@ -117,6 +117,39 @@ async fn resolve_session_context(
     (uin, db)
 }
 
+const PROFILE_ACCESS_ERROR: &str = "Hồ sơ dữ liệu thuộc tài khoản khác hoặc chưa đăng nhập";
+
+async fn configured_history_allows_access(session: &Arc<Mutex<Session>>, db_path: &str) -> bool {
+    // An empty path is resolved from the signed-in account separately for every request.
+    if db_path.is_empty() {
+        return true;
+    }
+    let uin = session.lock().await.login.as_ref().map(|login| login.uin.clone());
+    let path = std::path::PathBuf::from(db_path);
+    tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+        use rusqlite::{Connection, OpenFlags, OptionalExtension};
+
+        if !path.try_exists()? {
+            return Ok(true);
+        }
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let has_owner_table: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'profile_owner')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_owner_table {
+            return Ok(true);
+        }
+        let owner: Option<String> = conn
+            .query_row("SELECT account_id FROM profile_owner WHERE id = 1", [], |row| row.get(0))
+            .optional()?;
+        Ok(owner.is_none() || owner == uin)
+    })
+    .await
+    .is_ok_and(|access| access.unwrap_or(false))
+}
+
 fn load_account_threads(uin: &str, db_path: &str, max_msgs: usize) -> Vec<chat::Thread> {
     let mut threads = if !uin.is_empty() {
         chat::load_threads_cache_for(uin)
@@ -150,6 +183,15 @@ pub async fn handle_mcp_request_bound(
     // JSON-RPC notifications have no `id`
     if id.is_none() || method.starts_with("notifications/") {
         return None;
+    }
+    if matches!(method, "tools/call" | "resources/read")
+        && !configured_history_allows_access(session, db_path).await
+    {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32000, "message": PROFILE_ACCESS_ERROR }
+        }));
     }
     let req_id = id.unwrap_or(Value::Null);
 
@@ -727,6 +769,9 @@ pub async fn handle_rest_request(
     body: &str,
     db_path: &str,
 ) -> (u16, Value) {
+    if !configured_history_allows_access(session, db_path).await {
+        return (403, json!({ "error": PROFILE_ACCESS_ERROR }));
+    }
     let (path, query_str) = path_and_query
         .split_once('?')
         .unwrap_or((path_and_query, ""));
@@ -972,6 +1017,7 @@ pub async fn run_local_http_server(
                 200 => "200 OK",
                 202 => "202 Accepted",
                 400 => "400 Bad Request",
+                403 => "403 Forbidden",
                 404 => "404 Not Found",
                 _ => "500 Internal Server Error",
             };

@@ -1581,12 +1581,13 @@ impl MessageStore {
         if rows == 0 {
             if is_tombstone {
                 let _ = self.conn.execute(
-                    "UPDATE messages SET raw_json = ?1, msg_type = ?2, text = ?4 WHERE msg_id = ?3",
+                    "UPDATE messages SET raw_json = ?1, msg_type = ?2, text = ?4 WHERE msg_id = ?3 AND thread_id = ?5",
                     params![
                         VANISH_TOMBSTONE_JSON,
                         msg.msg_type,
                         msg.msg_id,
-                        msg.text
+                        msg.text,
+                        msg.thread_id,
                     ],
                 );
             } else if is_incoming_undo {
@@ -1594,9 +1595,10 @@ impl MessageStore {
                     "UPDATE messages
                      SET text = '[Tin nhắn đã thu hồi]', msg_type = 'chat.undo', raw_json = '{}'
                      WHERE msg_id = ?1
+                       AND thread_id = ?2
                        AND is_outgoing = 1
                        AND raw_json NOT LIKE '%\"vanished\":true%'",
-                    params![msg.msg_id],
+                    params![msg.msg_id, msg.thread_id],
                 );
                 // Anti-recall: never overwrite saved original text, raw_json, or msg_type
                 // with a `[Tin nhắn đã thu hồi]` / `chat.undo` payload; mark existing content.
@@ -1604,12 +1606,13 @@ impl MessageStore {
                     "UPDATE messages
                      SET text = '[Đã thu hồi] ' || text
                      WHERE msg_id = ?1
+                       AND thread_id = ?2
                        AND is_outgoing = 0
                        AND TRIM(text) != ''
                        AND TRIM(text) != '[Tin nhắn đã thu hồi]'
                        AND TRIM(text) NOT LIKE '[Đã thu hồi]%'
                        AND raw_json NOT LIKE '%\"vanished\":true%'",
-                    params![msg.msg_id],
+                    params![msg.msg_id, msg.thread_id],
                 );
             } else if !msg.raw_json.is_empty() {
                 let _ = self.conn.execute(
@@ -1633,9 +1636,9 @@ impl MessageStore {
                              WHEN TRIM(?4) != '' THEN ?4
                              ELSE text
                          END
-                     WHERE msg_id = ?3
+                     WHERE msg_id = ?3 AND thread_id = ?5
                        AND raw_json NOT LIKE '%\"vanished\":true%'",
-                    params![msg.raw_json, msg.msg_type, msg.msg_id, msg.text],
+                    params![msg.raw_json, msg.msg_type, msg.msg_id, msg.text, msg.thread_id],
                 );
             } else if trimmed.starts_with("[Đã thu hồi]") {
                 let _ = self.conn.execute(
@@ -1646,9 +1649,9 @@ impl MessageStore {
                              THEN '[Đã thu hồi] ' || text
                          ELSE text
                      END
-                     WHERE msg_id = ?1
+                     WHERE msg_id = ?1 AND thread_id = ?3
                        AND raw_json NOT LIKE '%\"vanished\":true%'",
-                    params![msg.msg_id, msg.text],
+                    params![msg.msg_id, msg.text, msg.thread_id],
                 );
             }
         }
