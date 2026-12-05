@@ -39,7 +39,7 @@ impl Drop for Fixture {
 mod windows {
     use super::*;
     use std::fs::{self, File, OpenOptions};
-    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt};
     use std::path::Path;
     use std::process::Output;
     use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
@@ -265,11 +265,13 @@ mod windows {
     #[test]
     fn automatic_copy_preserves_originals_profiles_and_installer_files_on_long_paths() {
         let mut storage = Storage::new();
-        for _ in 0..5 {
-            storage
-                .local
-                .push("long-fallback-directory-for-windows-copy-verification");
-        }
+        // Keep the selected profile short enough for SetCurrentDirectoryW, while the
+        // staging component and database filename take publication beyond MAX_PATH.
+        let fallback_len = storage.fallback().as_os_str().encode_wide().count();
+        let component_len = 238_usize
+            .checked_sub(fallback_len + 1)
+            .expect("Windows temporary directory must leave room for the fixture");
+        storage.local.push("x".repeat(component_len));
         let old = storage.installed_dir();
         let profile = Path::new("profiles").join("example");
         fs::create_dir_all(old.join(&profile)).unwrap();
