@@ -91,6 +91,29 @@ fn hydration_restores_wire_identity_only_when_the_local_id_matches() {
 }
 
 #[test]
+fn single_thread_hydration_keeps_distinct_restored_ids_with_matching_content() {
+    let mut store = MessageStore::open(":memory:").unwrap();
+    for id in ["first", "second"] {
+        let mut restored = message(id, "thread-a");
+        restored.raw_json = serde_json::json!({"backup_wire": {"msgId": id}}).to_string();
+        store.upsert_message(&restored).unwrap();
+    }
+
+    let mut thread = Thread {
+        id: "thread-a".into(),
+        ..Default::default()
+    };
+    assert_eq!(store.hydrate_single_thread(&mut thread, 10).unwrap(), 2);
+    let mut ids: Vec<_> = thread
+        .messages
+        .iter()
+        .map(|message| message.action_message_id().unwrap())
+        .collect();
+    ids.sort();
+    assert_eq!(ids, ["first", "second"]);
+}
+
+#[test]
 fn expiring_restored_media_removes_only_the_tombstoned_attachment() {
     let mut store = MessageStore::open(":memory:").unwrap();
     for id in ["expiring", "active"] {

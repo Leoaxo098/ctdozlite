@@ -2644,8 +2644,15 @@ impl MessageStore {
                     cm.backup_media_ref = Some(format!("backup-media:{}", cm.id));
                 }
                 if let Some(existing) = t.messages.iter_mut().find(|existing| {
+                    // Preserve the legacy cache heuristic without conflating restored IDs.
+                    let can_match_by_content = existing.id.is_empty()
+                        || cm.id.is_empty()
+                        || (!existing.is_restored()
+                            && !cm.is_restored()
+                            && existing.backup_media_ref.is_none()
+                            && cm.backup_media_ref.is_none());
                     (!cm.id.is_empty() && existing.storage_message_id() == cm.id)
-                        || ((existing.id.is_empty() || cm.id.is_empty())
+                        || (can_match_by_content
                             && existing.text == cm.text
                             && existing.is_outgoing == cm.is_outgoing
                             && (existing.ts == cm.ts
