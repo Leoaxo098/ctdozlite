@@ -515,30 +515,26 @@ fn rejects_invalid_backup_image() {
 #[test]
 fn imported_messages_with_distinct_ids_are_not_collapsed_on_load() {
     let mut store = zalo_rust::store::MessageStore::open(":memory:").unwrap();
-    store
-        .upsert_thread(&zalo_rust::store::StoredThread {
-            thread_id: "thread-1".into(),
-            name: "Friend".into(),
-            is_group: false,
-            last_ts: 1700000000000,
-            ..Default::default()
+    let thread = zalo_rust::store::StoredThread {
+        thread_id: "thread-1".into(),
+        name: "Friend".into(),
+        last_ts: 1700000000000,
+        ..Default::default()
+    };
+    let records = ["message-1", "message-2"].map(|id| {
+        serde_json::json!({
+            "msgId": id,
+            "toUid": "thread-1",
+            "fromUid": "peer-1",
+            "serverTime": 1700000000000_i64,
+            "msgType": 1,
+            "message": "same text",
         })
-        .unwrap();
-    for id in ["message-1", "message-2"] {
-        store
-            .upsert_message(&zalo_rust::store::StoredMessage {
-                msg_id: id.into(),
-                thread_id: "thread-1".into(),
-                sender_id: "peer-1".into(),
-                sender_name: "Friend".into(),
-                text: "same text".into(),
-                msg_type: "chat.text".into(),
-                ts: 1700000000000,
-                is_outgoing: false,
-                raw_json: String::new(),
-            })
-            .unwrap();
-    }
+    });
+    assert_eq!(
+        merge_desktop_records(&mut store, &[thread], records, "self-1").unwrap(),
+        2
+    );
     let mut threads = Vec::new();
     store.hydrate_threads(&mut threads, 20).unwrap();
     assert_eq!(threads[0].messages.len(), 2);
