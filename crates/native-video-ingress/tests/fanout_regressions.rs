@@ -28,16 +28,43 @@ fn new_or_reenabled_leg_waits_for_fresh_idr() {
     let enabled = Arc::new(AtomicBool::new(true));
     let mut fanout = VideoFanout::default();
     let leg = fanout.subscribe(&enabled);
+    assert!(fanout.take_keyframe_request());
     fanout.publish(vec![1], true);
+    assert_eq!(fanout.pop(leg), Some(vec![1]));
+
     enabled.store(false, Ordering::Release);
     fanout.publish(vec![2], false);
+    assert!(!fanout.take_keyframe_request());
+
     enabled.store(true, Ordering::Release);
     fanout.publish(vec![3], false);
     assert_eq!(fanout.pop(leg), None);
+    assert!(fanout.take_keyframe_request());
+
     fanout.publish(vec![4], true);
     assert_eq!(fanout.pop(leg), Some(vec![4]));
     fanout.unsubscribe(leg);
     assert_eq!(fanout.pop(leg), None);
+}
+
+#[test]
+fn initially_disabled_leg_requests_idr_when_enabled() {
+    let enabled = Arc::new(AtomicBool::new(false));
+    let mut fanout = VideoFanout::default();
+    let leg = fanout.subscribe(&enabled);
+    assert!(fanout.take_keyframe_request());
+
+    fanout.publish(vec![1], true);
+    assert_eq!(fanout.pop(leg), None);
+    assert!(!fanout.take_keyframe_request());
+
+    enabled.store(true, Ordering::Release);
+    fanout.publish(vec![2], false);
+    assert_eq!(fanout.pop(leg), None);
+    assert!(fanout.take_keyframe_request());
+
+    fanout.publish(vec![3], true);
+    assert_eq!(fanout.pop(leg), Some(vec![3]));
 }
 
 #[test]
