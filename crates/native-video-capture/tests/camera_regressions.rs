@@ -196,6 +196,58 @@ mod tests {
         assert!(run_helper_if_requested(&["app".into(), CAPTURE_FLAG.into()]).is_err());
     }
 
+    struct FlushRecorder {
+        bytes: Vec<u8>,
+        flushes: usize,
+    }
+
+    impl Write for FlushRecorder {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            self.bytes.extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
+    /// The helper may call `process::exit` immediately after writing, so the
+    /// list must reach stdout (and be flushed) before the command returns.
+    #[test]
+    fn flushes_device_list_before_helper_exits() {
+        let devices = vec![CameraDevice {
+            id: "nokhwa:index:0".into(),
+            label: "FaceTime HD Camera".into(),
+        }];
+        let mut writer = FlushRecorder {
+            bytes: Vec::new(),
+            flushes: 0,
+        };
+        write_devices(&mut writer, &devices).unwrap();
+        assert_eq!(writer.flushes, 1);
+        assert_eq!(
+            serde_json::from_slice::<Vec<CameraDevice>>(&writer.bytes).unwrap(),
+            devices
+        );
+    }
+
+    #[test]
+    fn rejects_oversized_device_list_before_writing() {
+        let devices = vec![CameraDevice {
+            id: "nokhwa:index:0".into(),
+            label: "x".repeat(MAX_LIST_BYTES),
+        }];
+        let mut writer = FlushRecorder {
+            bytes: Vec::new(),
+            flushes: 0,
+        };
+        assert!(write_devices(&mut writer, &devices).is_err());
+        assert!(writer.bytes.is_empty());
+        assert_eq!(writer.flushes, 0);
+    }
+
     /// Verify that stopping a blocked helper closes its stdout pipe and lets
     /// the reader thread finish within the shutdown budget.
     #[test]

@@ -245,6 +245,8 @@ dependencies = [
  "anyhow",
  "image",
  "nokhwa",
+ "nokhwa-bindings-macos",
+ "nokhwa-bindings-windows",
  "serde",
  "serde_json",
 ]
