@@ -122,11 +122,7 @@ pub fn run_helper_if_requested(args: &[String]) -> Result<bool> {
                 bail!("Tham số liệt kê camera không hợp lệ.");
             }
             let devices = native_devices()?;
-            let bytes = serde_json::to_vec(&devices)?;
-            if bytes.len() > MAX_LIST_BYTES {
-                bail!("Danh sách camera vượt giới hạn.");
-            }
-            std::io::stdout().lock().write_all(&bytes)?;
+            write_devices(&mut std::io::stdout().lock(), &devices)?;
             Ok(true)
         }
         Some(CAPTURE_FLAG) => {
@@ -457,6 +453,21 @@ fn parse_devices(bytes: &[u8]) -> Result<Vec<CameraDevice>> {
     Ok(devices)
 }
 
+/// Serialize the device list, then flush it so the helper's immediate exit
+/// cannot drop JSON still buffered in the standard library's line writer.
+///
+/// # Errors
+/// Returns an error for oversized output or a write/flush failure.
+fn write_devices(writer: &mut impl Write, devices: &[CameraDevice]) -> Result<()> {
+    let bytes = serde_json::to_vec(devices)?;
+    if bytes.len() > MAX_LIST_BYTES {
+        bail!("Danh sách camera vượt giới hạn.");
+    }
+    writer.write_all(&bytes)?;
+    writer.flush()?;
+    Ok(())
+}
+
 /// Query native camera devices without triggering capture permission.
 ///
 /// # Errors
@@ -504,6 +515,69 @@ fn nearest_format(formats: impl IntoIterator<Item = CameraFormat>) -> Result<Cam
             (distance, format.frame_rate().abs_diff(15))
         })
         .ok_or_else(|| anyhow!("Camera không hỗ trợ định dạng RGB/YUYV/NV12/MJPEG trong giới hạn."))
+}
+
+/// Open a camera with a mode chosen before construction, so no unrelated
+/// driver default is applied first.
+///
+/// # Errors
+/// Returns an error if the native mode list cannot be read, no bounded
+/// decodable mode exists, or the backend cannot open the device.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn open_camera(index: CameraIndex) -> Result<Camera> {
+    let format = nearest_format(supported_formats(&index)?)?;
+    Camera::new(
+        index,
+        RequestedFormat::new::<RgbFormat>(RequestedFormatType::Exact(format)),
+    )
+    .context(CAMERA_STOPPED)
+}
+
+/// Open the selected camera and refine its mode through `nokhwa`.
+///
+/// Other backends enumerate modes correctly, so the mode applied at
+/// construction is replaced before the stream opens.
+///
+/// # Errors
+/// Returns an error if the backend cannot enumerate modes or open the device.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn open_camera(index: CameraIndex) -> Result<Camera> {
+    let mut camera = Camera::new(
+        index,
+        RequestedFormat::new::<RgbFormat>(RequestedFormatType::None),
+    )
+    .context(CAMERA_STOPPED)?;
+    let format = nearest_format(camera.compatible_camera_formats().context(CAMERA_STOPPED)?)?;
+    camera
+        .set_camera_requset(RequestedFormat::new::<RgbFormat>(
+            RequestedFormatType::Exact(format),
+        ))
+        .context(CAMERA_STOPPED)?;
+    Ok(camera)
+}
+
+/// Read every native capture mode without selecting or applying one.
+///
+/// nokhwa 0.10.11 inverts its macOS `compatible_camera_formats()` filter and
+/// stops enumerating Windows `FrameFormat`s after two distinct values, so
+/// these platforms read the backend's complete mode list directly.
+///
+/// # Errors
+/// Returns an error if the backend cannot read the device modes.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn supported_formats(index: &CameraIndex) -> Result<Vec<CameraFormat>> {
+    #[cfg(target_os = "macos")]
+    {
+        nokhwa_bindings_macos::AVCaptureDevice::new(index)
+            .and_then(|device| device.supported_formats())
+            .context(CAMERA_STOPPED)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut device = nokhwa_bindings_windows::wmf::MediaFoundationDevice::new(index.clone())
+            .context(CAMERA_STOPPED)?;
+        device.compatible_format_list().context(CAMERA_STOPPED)
+    }
 }
 
 /// Convert a camera buffer to packed RGB with allocation limits derived from
@@ -592,14 +666,7 @@ fn capture_native(device_id: &str) -> Result<()> {
     {
         bail!("Camera đã chọn không còn khả dụng.");
     }
-    let initial = RequestedFormat::new::<RgbFormat>(RequestedFormatType::None);
-    let mut camera = Camera::new(index, initial).context(CAMERA_STOPPED)?;
-    let format = nearest_format(camera.compatible_camera_formats().context(CAMERA_STOPPED)?)?;
-    camera
-        .set_camera_requset(RequestedFormat::new::<RgbFormat>(
-            RequestedFormatType::Exact(format),
-        ))
-        .context(CAMERA_STOPPED)?;
+    let mut camera = open_camera(index)?;
     camera.open_stream().context(CAMERA_STOPPED)?;
     let mut stdout = std::io::stdout().lock();
     let cadence = Duration::from_millis(1000 / 15);
