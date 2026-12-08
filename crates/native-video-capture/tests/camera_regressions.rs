@@ -39,11 +39,37 @@ mod tests {
         }
     }
 
+    struct HeaderOnlyReader {
+        bytes: Vec<u8>,
+        position: usize,
+        payload_reads: usize,
+    }
+
+    impl Read for HeaderOnlyReader {
+        fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+            if self.position >= self.bytes.len() {
+                self.payload_reads += 1;
+                return Ok(0);
+            }
+            let available = &self.bytes[self.position..];
+            let length = available.len().min(output.len());
+            output[..length].copy_from_slice(&available[..length]);
+            self.position += length;
+            Ok(length)
+        }
+    }
+
     #[test]
     fn rejects_oversized_dimensions_before_reading_payload() {
         let mut bytes = frame_bytes();
         bytes[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(read_frame(&mut bytes.as_slice()).is_err());
+        let mut reader = HeaderOnlyReader {
+            bytes,
+            position: 0,
+            payload_reads: 0,
+        };
+        assert!(read_frame(&mut reader).is_err());
+        assert_eq!(reader.payload_reads, 0);
         assert!(rgb_len(MAX_WIDTH, MAX_HEIGHT).is_ok());
         assert!(rgb_len(MAX_WIDTH + 1, 1).is_err());
         assert!(rgb_len(1, MAX_HEIGHT + 1).is_err());
@@ -93,6 +119,31 @@ mod tests {
         assert!(parse_index("nokhwa:string:\0").is_err());
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn keys_windows_devices_by_symbolic_link() {
+        let symlink = r"\\?\usb#vid_1234&pid_5678#camera";
+        let info = nokhwa::utils::CameraInfo::new(
+            "Camera",
+            "MediaFoundation Camera",
+            symlink,
+            CameraIndex::Index(0),
+        );
+        assert_eq!(device_key(&info), format!("nokhwa:string:{symlink}"));
+        assert!(matches!(
+            parse_index(&device_key(&info)),
+            Ok(CameraIndex::String(_))
+        ));
+        // An empty misc falls back to the positional key rather than an empty id.
+        let indexed = nokhwa::utils::CameraInfo::new(
+            "Camera",
+            "MediaFoundation Camera",
+            "",
+            CameraIndex::Index(3),
+        );
+        assert_eq!(device_key(&indexed), "nokhwa:index:3");
+    }
+
     #[test]
     fn bounds_device_json_and_count() {
         assert!(parse_devices(&vec![b' '; MAX_LIST_BYTES + 1]).is_err());
@@ -127,14 +178,39 @@ mod tests {
         assert!(nearest_format([gray]).is_err());
     }
 
-    /// V4L2 frame intervals are periods; 1/30 s is 30 fps and 2/15 s is 7 fps,
-    /// which nokhwa-bindings-linux discards outright.
+    /// V4L2 frame intervals are periods; only rates representable as whole
+    /// frames may reach the exact-mode constructor. 2/15 s (7.5 fps) cannot.
     #[test]
-    fn converts_interval_periods_to_whole_frame_rates() {
-        assert_eq!(fraction_fps(1, 30), Some(30));
-        assert_eq!(fraction_fps(2, 15), Some(7));
-        assert_eq!(fraction_fps(1, 1), Some(1));
-        assert_eq!(fraction_fps(0, 30), None);
+    fn converts_interval_periods_only_when_exactly_representable() {
+        assert_eq!(exact_fps(1, 30), Some(30));
+        assert_eq!(exact_fps(1, 1), Some(1));
+        assert_eq!(exact_fps(2, 15), None);
+        assert_eq!(exact_fps(0, 30), None);
+    }
+
+    #[test]
+    fn ranks_stepwise_intervals_near_the_capture_cadence() {
+        // 1/30 s .. 1/5 s in 1/30 s steps includes exactly 1/15 s (15 fps).
+        let rates = stepwise_fps(1, 30, 1, 5, 1, 30);
+        assert!(rates.contains(&30));
+        assert!(rates.contains(&15));
+        assert!(!rates.contains(&7));
+        // A range whose only period cannot be represented yields no modes.
+        assert!(stepwise_fps(2, 15, 2, 15, 1, 30).is_empty());
+    }
+
+    #[test]
+    fn considers_interior_stepwise_sizes_near_the_capture_target() {
+        let values = stepwise_axis(320, 2560, 32, 640);
+        assert!(values.contains(&320));
+        assert!(values.contains(&640));
+        assert!(values.contains(&2560));
+        // A target between steps still contributes its nearest aligned candidates.
+        let aligned = stepwise_axis(320, 2560, 48, 640);
+        assert!(aligned.contains(&608));
+        assert!(aligned.contains(&656));
+        assert!(stepwise_axis(320, 2560, 0, 640).contains(&640));
+        assert!(stepwise_axis(2560, 320, 32, 640).is_empty());
     }
 
     #[test]
@@ -168,20 +244,46 @@ mod tests {
             FrameFormat::RAWBGR,
         );
         assert_eq!(decode_rgb(&bgr).unwrap().rgb, [1, 2, 3, 4, 5, 6]);
-        let yuyv = nokhwa::Buffer::new(
-            Resolution::new(2, 1),
-            &[16, 128, 16, 128],
-            FrameFormat::YUYV,
-        );
-        assert_eq!(decode_rgb(&yuyv).unwrap().rgb.len(), 6);
+        let yuyv =
+            nokhwa::Buffer::new(Resolution::new(2, 1), &[76, 85, 76, 255], FrameFormat::YUYV);
+        assert_eq!(decode_rgb(&yuyv).unwrap().rgb, [255, 0, 0, 255, 0, 0]);
         let nv12 = nokhwa::Buffer::new(
             Resolution::new(2, 2),
-            &[16, 16, 16, 16, 128, 128],
+            &[76, 76, 76, 76, 85, 255],
             FrameFormat::NV12,
         );
-        assert_eq!(decode_rgb(&nv12).unwrap().rgb.len(), 12);
+        assert_eq!(
+            decode_rgb(&nv12).unwrap().rgb,
+            [255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0]
+        );
         let truncated = nokhwa::Buffer::new(Resolution::new(2, 2), &[16], FrameFormat::NV12);
         assert!(decode_rgb(&truncated).is_err());
+    }
+
+    #[test]
+    fn removes_row_stride_before_decoding_native_frames() {
+        // 2x1 YUYV whose 8-byte stride is wider than its 4-byte payload row.
+        let yuyv = nokhwa::Buffer::new(
+            Resolution::new(2, 1),
+            &[76, 85, 76, 255, 0, 0, 0, 0],
+            FrameFormat::YUYV,
+        );
+        assert_eq!(decode_rgb(&yuyv).unwrap().rgb, [255, 0, 0, 255, 0, 0]);
+        // 2x2 NV12 with an 8-byte stride: two padded luma rows, one padded UV row.
+        let data = [
+            76, 76, 0, 0, 0, 0, 0, 0, //
+            76, 76, 0, 0, 0, 0, 0, 0, //
+            85, 255, 0, 0, 0, 0, 0, 0,
+        ];
+        let nv12 = nokhwa::Buffer::new(Resolution::new(2, 2), &data, FrameFormat::NV12);
+        assert_eq!(
+            decode_rgb(&nv12).unwrap().rgb,
+            [255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0]
+        );
+        // Packed payloads still decode directly, including a 1280-byte stride.
+        let packed =
+            nokhwa::Buffer::new(Resolution::new(2, 1), &[76, 85, 76, 255], FrameFormat::YUYV);
+        assert_eq!(decode_rgb(&packed).unwrap().rgb, [255, 0, 0, 255, 0, 0]);
     }
 
     #[test]
@@ -263,8 +365,13 @@ mod tests {
     #[test]
     fn stops_and_reaps_blocked_helper_within_two_seconds() {
         const CHILD_ENV: &str = "CTDO_CAMERA_LIFECYCLE_TEST_CHILD";
+        const READY_MARKER: &str = "CTDO_CAMERA_HELPER_READY";
         if std::env::var_os(CHILD_ENV).is_some() {
             // The test harness is a controlled helper with no driver or credential access.
+            let mut stdout = std::io::stdout();
+            stdout.write_all(READY_MARKER.as_bytes()).unwrap();
+            stdout.write_all(b"\n").unwrap();
+            stdout.flush().unwrap();
             thread::sleep(Duration::from_secs(60));
             return;
         }
@@ -286,23 +393,48 @@ mod tests {
         }
         let mut child = command.spawn().unwrap();
         let stdout = child.stdout.take().unwrap();
-        let (started_tx, started_rx) = mpsc::sync_channel(1);
-        let reader = thread::spawn(move || {
-            started_tx.send(()).unwrap();
-            let mut output = Vec::new();
-            // A blocked owned pipe read must reach EOF when its sole writer is killed.
-            stdout.take(1024).read_to_end(&mut output).unwrap();
-        });
-        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // Own the child before waiting so a readiness failure still kills and
+        // reaps it when this test panics.
         let mut process = CameraProcess {
             helper: HelperChild {
                 child,
                 reaped: false,
+                diagnostics: None,
+                diagnostic_text: None,
             },
-            reader: Some(reader),
+            reader: None,
             mailbox: Arc::default(),
             stopped: false,
         };
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let reader = thread::spawn(move || {
+            let mut stdout = stdout;
+            let mut seen = Vec::new();
+            let mut buffer = [0_u8; 256];
+            loop {
+                match stdout.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        seen.extend_from_slice(&buffer[..read]);
+                        if seen
+                            .windows(READY_MARKER.len())
+                            .any(|window| window == READY_MARKER.as_bytes())
+                        {
+                            let _ = ready_tx.send(());
+                            break;
+                        }
+                        if seen.len() > 64 * 1024 {
+                            seen.drain(..32 * 1024);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        process.reader = Some(reader);
+        ready_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("helper did not signal readiness");
         let started = Instant::now();
         process.stop().unwrap();
         assert!(started.elapsed() < Duration::from_secs(2));
