@@ -10,6 +10,7 @@ use nokhwa::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     io::{Read, Write},
     process::{Child, Command, Stdio},
     sync::{mpsc, Arc, Condvar, Mutex},
@@ -26,6 +27,8 @@ const MAX_WIDTH: u32 = 1920;
 const MAX_HEIGHT: u32 = 1088;
 const MAGIC: &[u8; 8] = b"ZCAMRGB1";
 const HEADER_LEN: usize = 20;
+const MAX_DIAGNOSTIC_BYTES: usize = 8 * 1024;
+const MAX_INTERVAL_STEPS: usize = 256;
 const CAMERA_STOPPED: &str =
     "Camera đã dừng hoặc không khả dụng. Kiểm tra kết nối, quyền camera và định dạng được hỗ trợ.";
 
@@ -100,10 +103,15 @@ pub fn list_devices() -> Result<Vec<CameraDevice>> {
         })
         .context("Không tạo được luồng đọc camera.")?;
     let output = rx.recv_timeout(Duration::from_secs(5));
-    let cleanup = helper.stop();
-    let joined = reader.join();
-    cleanup?;
-    joined.map_err(|_| anyhow!("Luồng đọc danh sách camera đã dừng."))?;
+    // A stuck helper must not extend discovery past its deadline: hand the
+    // child and reader to a cleanup task that reaps and joins them in order.
+    thread::Builder::new()
+        .name("native-camera-list-cleanup".into())
+        .spawn(move || {
+            let _ = helper.stop();
+            let _ = reader.join();
+        })
+        .context("Không tạo được luồng dọn dẹp camera.")?;
     let output = output
         .context("Camera không trả lời trong 5 giây.")?
         .context("Không đọc được danh sách camera.")?;
@@ -203,7 +211,10 @@ impl CameraProcess {
         drop(state);
         if let Some(error) = error {
             self.stop()?;
-            bail!(error);
+            return Err(with_diagnostics(
+                anyhow!(error),
+                self.helper.take_diagnostics(),
+            ));
         }
         Ok(None)
     }
@@ -241,11 +252,14 @@ impl Drop for CameraProcess {
 struct HelperChild {
     child: Child,
     reaped: bool,
+    // Bounded stderr drain kept separate from the RGB frame protocol.
+    diagnostics: Option<JoinHandle<String>>,
+    diagnostic_text: Option<String>,
 }
 
 impl HelperChild {
-    /// Start the current executable in helper mode with a dedicated stdout
-    /// pipe and an environment limited to OS and temporary-directory paths.
+    /// Start the current executable in helper mode with dedicated stdout and
+    /// stderr pipes and an environment limited to OS and temporary-directory paths.
     ///
     /// # Errors
     /// Returns an error if the executable path cannot be resolved or the child
@@ -257,8 +271,8 @@ impl HelperChild {
             .env_clear()
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            // No backend diagnostics may corrupt RGB stdout or accumulate without bounds.
-            .stderr(Stdio::null());
+            // Diagnostics stay off the frame pipe and are bounded by the drain.
+            .stderr(Stdio::piped());
         for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
             if let Some(value) = std::env::var_os(key) {
                 command.env(key, value);
@@ -269,36 +283,85 @@ impl HelperChild {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW avoids a console flash.
         }
+        let mut child = command
+            .spawn()
+            .context("Không khởi chạy được camera gốc.")?;
+        let diagnostics = child.stderr.take().and_then(|stderr| {
+            // If the drain cannot start, dropping the pipe gives the helper EPIPE
+            // rather than letting a chatty backend block on stderr.
+            thread::Builder::new()
+                .name("native-camera-stderr".into())
+                .spawn(move || read_diagnostics(stderr))
+                .ok()
+        });
         Ok(Self {
-            child: command
-                .spawn()
-                .context("Không khởi chạy được camera gốc.")?,
+            child,
             reaped: false,
+            diagnostics,
+            diagnostic_text: None,
         })
     }
 
-    /// Terminate the helper if it is still running and reap it exactly once.
+    /// Terminate the helper if it is still running, reap it exactly once, and
+    /// collect the bounded diagnostics its stderr produced.
     ///
     /// # Errors
     /// Returns an error if the child's status is unavailable, termination
     /// fails while the child is still running, or reaping fails.
     fn stop(&mut self) -> Result<()> {
-        if self.reaped {
-            return Ok(());
-        }
-        if self.child.try_wait()?.is_none() {
-            // The owned helper spawns no descendants; killing it closes the sole pipe writer.
-            if let Err(error) = self.child.kill() {
-                if self.child.try_wait()?.is_none() {
-                    return Err(error).context("Không dừng được camera gốc.");
+        if !self.reaped {
+            if self.child.try_wait()?.is_none() {
+                // The owned helper spawns no descendants; killing it closes the sole pipe writer.
+                if let Err(error) = self.child.kill() {
+                    if self.child.try_wait()?.is_none() {
+                        return Err(error).context("Không dừng được camera gốc.");
+                    }
                 }
             }
+            self.child
+                .wait()
+                .context("Không thu hồi được camera gốc.")?;
+            self.reaped = true;
         }
-        self.child
-            .wait()
-            .context("Không thu hồi được camera gốc.")?;
-        self.reaped = true;
+        if let Some(handle) = self.diagnostics.take() {
+            self.diagnostic_text = handle.join().ok().filter(|text| !text.is_empty());
+        }
         Ok(())
+    }
+
+    /// Take the helper's captured stderr, if any.
+    fn take_diagnostics(&mut self) -> Option<String> {
+        self.diagnostic_text.take()
+    }
+}
+
+/// Drain a helper's stderr, retaining at most `MAX_DIAGNOSTIC_BYTES` and
+/// discarding the rest so the child can never block on a full pipe.
+fn read_diagnostics(mut reader: impl Read) -> String {
+    let mut captured = Vec::new();
+    let mut buffer = [0_u8; 4096];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                let room = MAX_DIAGNOSTIC_BYTES.saturating_sub(captured.len());
+                if room > 0 {
+                    captured.extend_from_slice(&buffer[..read.min(room)]);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&captured).trim().to_string()
+}
+
+/// Attach helper diagnostics to an error without changing the generic message
+/// used for an unexpected pipe close.
+fn with_diagnostics(error: anyhow::Error, diagnostics: Option<String>) -> anyhow::Error {
+    match diagnostics {
+        Some(detail) => anyhow!("{error}\nChi tiết từ camera: {detail}"),
+        None => error,
     }
 }
 
@@ -394,6 +457,19 @@ fn index_key(index: &CameraIndex) -> String {
     }
 }
 
+/// Select a stable device key. Windows Media Foundation reports positional
+/// indices, so the symbolic link identifies the hardware across re-enumeration.
+fn device_key(info: &nokhwa::utils::CameraInfo) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        let symlink = info.misc();
+        if !symlink.is_empty() {
+            return format!("nokhwa:string:{symlink}");
+        }
+    }
+    index_key(info.index())
+}
+
 /// Recover the backend index from a stored camera identifier.
 ///
 /// # Errors
@@ -478,7 +554,7 @@ fn native_devices() -> Result<Vec<CameraDevice>> {
         .context("Không liệt kê được camera gốc trên hệ điều hành này.")?
         .into_iter()
         .map(|info| CameraDevice {
-            id: index_key(info.index()),
+            id: device_key(&info),
             label: info.human_name(),
         })
         .collect::<Vec<_>>();
@@ -544,9 +620,36 @@ fn open_camera(index: CameraIndex) -> Result<Camera> {
 fn supported_formats(index: &CameraIndex) -> Result<Vec<CameraFormat>> {
     #[cfg(target_os = "macos")]
     {
-        nokhwa_bindings_macos::AVCaptureDevice::new(index)
-            .and_then(|device| device.supported_formats())
-            .context(CAMERA_STOPPED)
+        use std::collections::{HashMap, HashSet};
+        let device = nokhwa_bindings_macos::AVCaptureDevice::new(index).context(CAMERA_STOPPED)?;
+        let raw = device.supported_formats_raw().context(CAMERA_STOPPED)?;
+        // nokhwa-bindings-macos `set_all` selects the last device format with a
+        // matching resolution (ignoring fourcc) but can reuse a frame-rate
+        // range from an earlier entry. Keep only the last format per resolution
+        // so the chosen fourcc and frame rate always share one backend entry.
+        let mut last_by_size = HashMap::new();
+        for (position, format) in raw.iter().enumerate() {
+            last_by_size.insert(
+                (format.resolution.width, format.resolution.height),
+                position,
+            );
+        }
+        let last_positions = last_by_size.into_values().collect::<HashSet<_>>();
+        Ok(raw
+            .iter()
+            .enumerate()
+            .filter(|(position, _)| last_positions.contains(position))
+            .flat_map(|(_, format)| {
+                let resolution = nokhwa::utils::Resolution::new(
+                    format.resolution.width as u32,
+                    format.resolution.height as u32,
+                );
+                format
+                    .fps_list
+                    .iter()
+                    .map(move |fps| CameraFormat::new(resolution, format.fourcc, *fps as u32))
+            })
+            .collect())
     }
     #[cfg(target_os = "windows")]
     {
@@ -561,13 +664,125 @@ fn supported_formats(index: &CameraIndex) -> Result<Vec<CameraFormat>> {
 }
 
 /// Convert a V4L2 frame interval (a frame period in seconds) to frames per
-/// second, truncating to whole frames like nokhwa does.
+/// second only when the rate is exactly representable as an integer.
 ///
-/// Returns `None` for zero intervals instead of dividing by zero.
+/// `CameraFormat` stores whole frames per second, so a truncated value such as
+/// 7 for `2/15` would be sent back to the driver as `1/7` and rejected.
+/// Intervals that cannot be represented exactly are excluded instead.
 // Stays outside the Linux gate so its regression test runs on every platform.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn fraction_fps(numerator: u32, denominator: u32) -> Option<u32> {
-    (numerator != 0).then(|| denominator / numerator)
+fn exact_fps(numerator: u32, denominator: u32) -> Option<u32> {
+    (numerator != 0 && denominator % numerator == 0).then(|| denominator / numerator)
+}
+
+/// Greatest common divisor used to keep enumerated rational periods small.
+fn gcd(mut left: u64, mut right: u64) -> u64 {
+    while right != 0 {
+        let remainder = left % right;
+        left = right;
+        right = remainder;
+    }
+    left.max(1)
+}
+
+/// Record the exact integer frame rate of one rational V4L2 period.
+fn push_rate(rates: &mut Vec<u32>, numerator: u64, denominator: u64) {
+    if numerator == 0 || denominator == 0 {
+        return;
+    }
+    let divisor = gcd(numerator, denominator);
+    let numerator = numerator / divisor;
+    let denominator = denominator / divisor;
+    if numerator <= u64::from(u32::MAX) && denominator <= u64::from(u32::MAX) {
+        if let Some(fps) = exact_fps(numerator as u32, denominator as u32) {
+            rates.push(fps);
+        }
+    }
+}
+
+/// Enumerate the exact frame rates reachable across a stepwise V4L2 period
+/// range so the selector can rank them against its 15 fps target.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn stepwise_fps(
+    min_numerator: u32,
+    min_denominator: u32,
+    max_numerator: u32,
+    max_denominator: u32,
+    step_numerator: u32,
+    step_denominator: u32,
+) -> Vec<u32> {
+    let mut rates = Vec::new();
+    push_rate(
+        &mut rates,
+        u64::from(min_numerator),
+        u64::from(min_denominator),
+    );
+    push_rate(
+        &mut rates,
+        u64::from(max_numerator),
+        u64::from(max_denominator),
+    );
+    if min_denominator == 0 || max_denominator == 0 || step_numerator == 0 || step_denominator == 0
+    {
+        rates.sort_unstable();
+        rates.dedup();
+        return rates;
+    }
+    let step_numerator = u64::from(step_numerator);
+    let step_denominator = u64::from(step_denominator);
+    let max_numerator = u64::from(max_numerator);
+    let max_denominator = u64::from(max_denominator);
+    let mut numerator = u64::from(min_numerator);
+    let mut denominator = u64::from(min_denominator);
+    for _ in 0..MAX_INTERVAL_STEPS {
+        let next_numerator = numerator
+            .saturating_mul(step_denominator)
+            .saturating_add(step_numerator.saturating_mul(denominator));
+        let next_denominator = denominator.saturating_mul(step_denominator);
+        if next_denominator == 0 {
+            break;
+        }
+        // Stop once the next period exceeds the range's maximum.
+        if next_numerator.saturating_mul(max_denominator)
+            > max_numerator.saturating_mul(next_denominator)
+        {
+            break;
+        }
+        let divisor = gcd(next_numerator, next_denominator);
+        numerator = next_numerator / divisor;
+        denominator = next_denominator / divisor;
+        push_rate(&mut rates, numerator, denominator);
+    }
+    rates.sort_unstable();
+    rates.dedup();
+    rates
+}
+
+/// Choose step-aligned axis values for a stepwise V4L2 size: the bounds plus
+/// the candidates nearest the capture target, never the whole range.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn stepwise_axis(min: u32, max: u32, step: u32, target: u32) -> Vec<u32> {
+    if min > max {
+        return Vec::new();
+    }
+    let mut values = vec![min];
+    if max > min {
+        values.push(max);
+    }
+    if target >= min && target <= max {
+        if step == 0 {
+            values.push(target);
+        } else {
+            let aligned = min + ((target - min) / step) * step;
+            values.push(aligned);
+            if aligned < max {
+                values.push(aligned.saturating_add(step).min(max));
+            }
+        }
+    }
+    values.sort_unstable();
+    values.dedup();
+    values
 }
 
 /// Enumerate V4L2 modes straight from the driver: per pixel format, every
@@ -605,32 +820,47 @@ fn v4l_linux_modes(index: &CameraIndex) -> Result<Vec<CameraFormat>> {
         for size in sizes {
             let sizes = match size.size {
                 FrameSizeEnum::Discrete(discrete) => vec![discrete],
-                // Stepped ranges only expose their bounds as usable modes;
-                // middle sizes are not guaranteed to be valid on this driver.
-                FrameSizeEnum::Stepwise(step) => vec![step.min_width, step.max_width]
-                    .into_iter()
-                    .zip([step.min_height, step.max_height])
-                    .map(|(width, height)| v4l::framesize::Discrete { width, height })
-                    .collect(),
+                FrameSizeEnum::Stepwise(step) => {
+                    stepwise_axis(step.min_width, step.max_width, step.step_width, 640)
+                        .into_iter()
+                        .flat_map(|width| {
+                            stepwise_axis(step.min_height, step.max_height, step.step_height, 480)
+                                .into_iter()
+                                .map(move |height| v4l::framesize::Discrete { width, height })
+                        })
+                        .collect()
+                }
             };
             for v4l::framesize::Discrete { width, height } in sizes {
-                let intervals = device
-                    .enum_frameintervals(description.fourcc, width, height)
-                    .context(CAMERA_STOPPED)?;
+                // An unsupported interval query is per-size; keep other sizes
+                // and pixel formats usable, but surface device-wide failures.
+                let intervals = match device.enum_frameintervals(description.fourcc, width, height)
+                {
+                    Ok(intervals) => intervals,
+                    Err(_) => continue,
+                };
                 for interval in intervals {
                     // An interval is a frame period: fps = denominator / numerator.
-                    let fps = match interval.interval {
+                    let rates = match interval.interval {
                         FrameIntervalEnum::Discrete(fraction) => {
-                            fraction_fps(fraction.numerator, fraction.denominator)
+                            let mut rates = Vec::new();
+                            push_rate(
+                                &mut rates,
+                                u64::from(fraction.numerator),
+                                u64::from(fraction.denominator),
+                            );
+                            rates
                         }
-                        FrameIntervalEnum::Stepwise(step) => {
-                            fraction_fps(step.min.numerator, step.min.denominator)
-                                .into_iter()
-                                .chain(fraction_fps(step.max.numerator, step.max.denominator))
-                                .max()
-                        }
+                        FrameIntervalEnum::Stepwise(step) => stepwise_fps(
+                            step.min.numerator,
+                            step.min.denominator,
+                            step.max.numerator,
+                            step.max.denominator,
+                            step.step.numerator,
+                            step.step.denominator,
+                        ),
                     };
-                    if let Some(fps) = fps {
+                    for fps in rates {
                         formats.push(CameraFormat::new(
                             nokhwa::utils::Resolution::new(width, height),
                             frame_format,
@@ -642,6 +872,92 @@ fn v4l_linux_modes(index: &CameraIndex) -> Result<Vec<CameraFormat>> {
         }
     }
     Ok(formats)
+}
+
+/// Remove native row padding so the decoder sees a tightly packed frame.
+///
+/// `nokhwa::Buffer` carries no stride field, so the stride is derived from the
+/// mapped payload length. Packed payloads are borrowed unchanged; padded ones
+/// are copied row by row. Truncated payloads are still rejected.
+///
+/// # Errors
+/// Returns an error for unsupported formats or a payload that cannot describe
+/// whole rows for the reported dimensions.
+fn packed_input<'a>(
+    data: &'a [u8],
+    width: u32,
+    height: u32,
+    format: FrameFormat,
+) -> Result<Cow<'a, [u8]>> {
+    let width = width as usize;
+    let height = height as usize;
+    let row_bytes = match format {
+        FrameFormat::YUYV => width.checked_mul(2),
+        FrameFormat::NV12 | FrameFormat::GRAY => Some(width),
+        FrameFormat::RAWRGB | FrameFormat::RAWBGR => width.checked_mul(3),
+        _ => None,
+    }
+    .filter(|row_bytes| *row_bytes > 0)
+    .ok_or_else(|| anyhow!("Định dạng hình ảnh camera không hợp lệ."))?;
+    if format == FrameFormat::NV12 {
+        if height == 0 || height % 2 != 0 {
+            bail!("Định dạng hình ảnh camera không hợp lệ.");
+        }
+        let tight = width
+            .checked_mul(height)
+            .and_then(|pixels| pixels.checked_mul(3))
+            .map(|bytes| bytes / 2)
+            .filter(|bytes| *bytes > 0)
+            .ok_or_else(|| anyhow!("Kích thước hình ảnh camera không hợp lệ."))?;
+        if data.len() == tight {
+            return Ok(Cow::Borrowed(data));
+        }
+        let units = height
+            .checked_mul(3)
+            .map(|rows| rows / 2)
+            .filter(|units| *units > 0)
+            .ok_or_else(|| anyhow!("Kích thước hình ảnh camera không hợp lệ."))?;
+        if data.len() < tight || data.len() % units != 0 {
+            bail!("Độ dài dữ liệu camera không hợp lệ.");
+        }
+        let stride = data.len() / units;
+        if stride < row_bytes {
+            bail!("Độ dài dữ liệu camera không hợp lệ.");
+        }
+        let luma = stride
+            .checked_mul(height)
+            .ok_or_else(|| anyhow!("Kích thước hình ảnh camera không hợp lệ."))?;
+        let mut packed = Vec::with_capacity(tight);
+        for row in 0..height {
+            let start = row * stride;
+            packed.extend_from_slice(&data[start..start + row_bytes]);
+        }
+        for row in 0..height / 2 {
+            let start = luma + row * stride;
+            packed.extend_from_slice(&data[start..start + row_bytes]);
+        }
+        return Ok(Cow::Owned(packed));
+    }
+    let tight = row_bytes
+        .checked_mul(height)
+        .filter(|bytes| *bytes > 0)
+        .ok_or_else(|| anyhow!("Kích thước hình ảnh camera không hợp lệ."))?;
+    if data.len() == tight {
+        return Ok(Cow::Borrowed(data));
+    }
+    if data.len() < tight || data.len() % height != 0 {
+        bail!("Độ dài dữ liệu camera không hợp lệ.");
+    }
+    let stride = data.len() / height;
+    if stride < row_bytes {
+        bail!("Độ dài dữ liệu camera không hợp lệ.");
+    }
+    let mut packed = Vec::with_capacity(tight);
+    for row in 0..height {
+        let start = row * stride;
+        packed.extend_from_slice(&data[start..start + row_bytes]);
+    }
+    Ok(Cow::Owned(packed))
 }
 
 /// Convert a camera buffer to packed RGB with allocation limits derived from
@@ -675,25 +991,28 @@ fn decode_rgb(buffer: &nokhwa::Buffer) -> Result<RawFrame> {
         }
         image.into_rgb8().into_raw()
     } else {
-        let input_len = match buffer.source_frame_format() {
+        let format = buffer.source_frame_format();
+        let input_len = match format {
             FrameFormat::YUYV if width % 2 == 0 => pixels * 2,
             FrameFormat::NV12 if width % 2 == 0 && height % 2 == 0 => pixels * 3 / 2,
             FrameFormat::RAWRGB | FrameFormat::RAWBGR => expected,
             FrameFormat::GRAY => pixels,
             _ => bail!("Định dạng hình ảnh camera không hợp lệ."),
         };
-        if data.len() != input_len {
+        // The Linux backend maps the driver buffer without stripping row stride.
+        let packed = packed_input(data, width, height, format)?;
+        if packed.len() != input_len {
             bail!("Độ dài dữ liệu camera không hợp lệ.");
         }
         let mut rgb = vec![0; expected];
-        if buffer.source_frame_format() == FrameFormat::RAWBGR {
+        if format == FrameFormat::RAWBGR {
             // nokhwa-core 0.1.9 incorrectly requires even dimensions for packed BGR888.
             // BGR has no chroma subsampling: every validated three-byte pixel stands alone.
-            for (input, output) in data.chunks_exact(3).zip(rgb.chunks_exact_mut(3)) {
+            for (input, output) in packed.chunks_exact(3).zip(rgb.chunks_exact_mut(3)) {
                 output.copy_from_slice(&[input[2], input[1], input[0]]);
             }
         } else {
-            buffer
+            nokhwa::Buffer::new(resolution, packed.as_ref(), format)
                 .decode_image_to_buffer::<RgbFormat>(&mut rgb)
                 .context(CAMERA_STOPPED)?;
         }
