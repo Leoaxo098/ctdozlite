@@ -1,9 +1,22 @@
 # Native video capture
 
 Native camera enumeration and RGB capture through a managed helper process.
-The host executable must call `run_helper_if_requested` before normal startup.
+
+The host executable must call `run_helper_if_requested` before normal startup
+and honour its result:
+
+- `Ok(false)` — not a helper invocation; continue normal startup.
+- `Ok(true)` — helper work finished; exit successfully so the parent sees EOF.
+- `Err` — helper failed; exit with a failure status and report the error.
+
+Continuing startup after `Ok(true)` keeps stdout open and can make the parent
+time out even though discovery succeeded.
 
 Run `cargo test --locked --manifest-path crates/native-video-capture/Cargo.toml`.
+
+On Ubuntu, the locked V4L2 dependency generates bindings at build time and
+needs `pkg-config`, `clang`, and `libclang-dev` (the CI workflow installs
+these): `sudo apt-get install pkg-config clang libclang-dev`.
 
 ## Platform notes
 
