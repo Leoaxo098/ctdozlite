@@ -127,6 +127,16 @@ mod tests {
         assert!(nearest_format([gray]).is_err());
     }
 
+    /// V4L2 frame intervals are periods; 1/30 s is 30 fps and 2/15 s is 7 fps,
+    /// which nokhwa-bindings-linux discards outright.
+    #[test]
+    fn converts_interval_periods_to_whole_frame_rates() {
+        assert_eq!(fraction_fps(1, 30), Some(30));
+        assert_eq!(fraction_fps(2, 15), Some(7));
+        assert_eq!(fraction_fps(1, 1), Some(1));
+        assert_eq!(fraction_fps(0, 30), None);
+    }
+
     #[test]
     fn excludes_subsampled_modes_when_dimensions_cannot_be_decoded() {
         let odd_yuyv = CameraFormat::new_from(639, 480, FrameFormat::YUYV, 15);
