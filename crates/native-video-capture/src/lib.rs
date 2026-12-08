@@ -523,7 +523,6 @@ fn nearest_format(formats: impl IntoIterator<Item = CameraFormat>) -> Result<Cam
 /// # Errors
 /// Returns an error if the native mode list cannot be read, no bounded
 /// decodable mode exists, or the backend cannot open the device.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn open_camera(index: CameraIndex) -> Result<Camera> {
     let format = nearest_format(supported_formats(&index)?)?;
     Camera::new(
@@ -533,38 +532,15 @@ fn open_camera(index: CameraIndex) -> Result<Camera> {
     .context(CAMERA_STOPPED)
 }
 
-/// Open the selected camera and refine its mode through `nokhwa`.
-///
-/// Other backends enumerate modes correctly, so the mode applied at
-/// construction is replaced before the stream opens.
-///
-/// # Errors
-/// Returns an error if the backend cannot enumerate modes or open the device.
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn open_camera(index: CameraIndex) -> Result<Camera> {
-    let mut camera = Camera::new(
-        index,
-        RequestedFormat::new::<RgbFormat>(RequestedFormatType::None),
-    )
-    .context(CAMERA_STOPPED)?;
-    let format = nearest_format(camera.compatible_camera_formats().context(CAMERA_STOPPED)?)?;
-    camera
-        .set_camera_requset(RequestedFormat::new::<RgbFormat>(
-            RequestedFormatType::Exact(format),
-        ))
-        .context(CAMERA_STOPPED)?;
-    Ok(camera)
-}
-
 /// Read every native capture mode without selecting or applying one.
 ///
-/// nokhwa 0.10.11 inverts its macOS `compatible_camera_formats()` filter and
-/// stops enumerating Windows `FrameFormat`s after two distinct values, so
-/// these platforms read the backend's complete mode list directly.
+/// nokhwa 0.10.11 inverts its macOS `compatible_camera_formats()` filter,
+/// stops enumerating Windows `FrameFormat`s after two distinct values, and
+/// pre-applies a driver default before refining the mode on Linux, so every
+/// platform reads its backend's complete mode list directly.
 ///
 /// # Errors
 /// Returns an error if the backend cannot read the device modes.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn supported_formats(index: &CameraIndex) -> Result<Vec<CameraFormat>> {
     #[cfg(target_os = "macos")]
     {
@@ -578,6 +554,94 @@ fn supported_formats(index: &CameraIndex) -> Result<Vec<CameraFormat>> {
             .context(CAMERA_STOPPED)?;
         device.compatible_format_list().context(CAMERA_STOPPED)
     }
+    #[cfg(target_os = "linux")]
+    {
+        v4l_linux_modes(index)
+    }
+}
+
+/// Convert a V4L2 frame interval (a frame period in seconds) to frames per
+/// second, truncating to whole frames like nokhwa does.
+///
+/// Returns `None` for zero intervals instead of dividing by zero.
+// Stays outside the Linux gate so its regression test runs on every platform.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn fraction_fps(numerator: u32, denominator: u32) -> Option<u32> {
+    (numerator != 0).then(|| denominator / numerator)
+}
+
+/// Enumerate V4L2 modes straight from the driver: per pixel format, every
+/// frame size, then every frame interval.
+///
+/// nokhwa-bindings-linux 0.1.4 selects modes from its own enumeration, but
+/// that list drops discrete intervals whose numerator is not 1 (e.g. 2/15),
+/// skips most stepwise frame sizes, and inverts its stepwise interval
+/// denominator check. This reads the same ioctls without those defects.
+///
+/// # Errors
+/// Returns an error if the device node cannot be opened or the frame size
+/// enumeration for a pixel format fails.
+#[cfg(target_os = "linux")]
+fn v4l_linux_modes(index: &CameraIndex) -> Result<Vec<CameraFormat>> {
+    use v4l::frameinterval::FrameIntervalEnum;
+    use v4l::framesize::FrameSizeEnum;
+    use v4l::video::Capture;
+
+    let device = v4l::Device::new(index.as_index()? as usize).context(CAMERA_STOPPED)?;
+    let mut formats = Vec::new();
+    for description in device.enum_formats().context(CAMERA_STOPPED)? {
+        let frame_format = match description.fourcc.str() {
+            Ok("YUYV") => FrameFormat::YUYV,
+            Ok("MJPG") => FrameFormat::MJPEG,
+            Ok("GRAY") => FrameFormat::GRAY,
+            Ok("RGB3") => FrameFormat::RAWRGB,
+            Ok("BGR3") => FrameFormat::RAWBGR,
+            Ok("NV12") => FrameFormat::NV12,
+            _ => continue,
+        };
+        let sizes = device
+            .enum_framesizes(description.fourcc)
+            .context(CAMERA_STOPPED)?;
+        for size in sizes {
+            let sizes = match size.size {
+                FrameSizeEnum::Discrete(discrete) => vec![discrete],
+                // Stepped ranges only expose their bounds as usable modes;
+                // middle sizes are not guaranteed to be valid on this driver.
+                FrameSizeEnum::Stepwise(step) => vec![step.min_width, step.max_width]
+                    .into_iter()
+                    .zip([step.min_height, step.max_height])
+                    .map(|(width, height)| v4l::framesize::Discrete { width, height })
+                    .collect(),
+            };
+            for v4l::framesize::Discrete { width, height } in sizes {
+                let intervals = device
+                    .enum_frameintervals(description.fourcc, width, height)
+                    .context(CAMERA_STOPPED)?;
+                for interval in intervals {
+                    // An interval is a frame period: fps = denominator / numerator.
+                    let fps = match interval.interval {
+                        FrameIntervalEnum::Discrete(fraction) => {
+                            fraction_fps(fraction.numerator, fraction.denominator)
+                        }
+                        FrameIntervalEnum::Stepwise(step) => {
+                            fraction_fps(step.min.numerator, step.min.denominator)
+                                .into_iter()
+                                .chain(fraction_fps(step.max.numerator, step.max.denominator))
+                                .max()
+                        }
+                    };
+                    if let Some(fps) = fps {
+                        formats.push(CameraFormat::new(
+                            nokhwa::utils::Resolution::new(width, height),
+                            frame_format,
+                            fps,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(formats)
 }
 
 /// Convert a camera buffer to packed RGB with allocation limits derived from
