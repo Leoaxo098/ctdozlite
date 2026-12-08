@@ -80,3 +80,27 @@ fn disabling_all_invalidates_queues_and_updates_permissions() {
     assert_eq!(fanout.pop(leg), None);
     assert!(fanout.take_keyframe_request());
 }
+
+#[test]
+fn reenable_after_disable_all_without_publish_requests_fresh_idr() {
+    let enabled = Arc::new(AtomicBool::new(true));
+    let mut fanout = VideoFanout::default();
+    let leg = fanout.subscribe(&enabled);
+    fanout.publish(vec![1], true);
+    assert_eq!(fanout.pop(leg), Some(vec![1]));
+    assert!(fanout.take_keyframe_request());
+
+    fanout.disable_all();
+    // Consume the pending request without an intervening publish(), then re-enable.
+    assert!(fanout.take_keyframe_request());
+    enabled.store(true, Ordering::Release);
+
+    // The leg was disabled while was_enabled stayed stale-true; the next P-frame
+    // must still raise a keyframe request instead of starving the leg.
+    fanout.publish(vec![2], false);
+    assert_eq!(fanout.pop(leg), None);
+    assert!(fanout.take_keyframe_request());
+
+    fanout.publish(vec![3], true);
+    assert_eq!(fanout.pop(leg), Some(vec![3]));
+}
