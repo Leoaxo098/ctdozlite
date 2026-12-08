@@ -82,10 +82,13 @@ impl VideoFanout {
     /// Disable all surviving legs and invalidate their queued references.
     pub fn disable_all(&mut self) {
         self.invalidate();
-        for slot in self.slots.values() {
+        for slot in self.slots.values_mut() {
             if let Some(enabled) = slot.enabled.upgrade() {
                 enabled.store(false, Ordering::Release);
             }
+            // Mirror the disabled-leg branch in publish so a leg re-enabled
+            // before the next publish still raises a keyframe request.
+            slot.was_enabled = false;
         }
     }
 
