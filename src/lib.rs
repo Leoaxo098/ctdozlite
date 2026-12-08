@@ -3,6 +3,10 @@ pub mod account_manager;
 pub mod app_lock;
 pub mod audio;
 pub mod background_accounts;
+/// Compatibility helpers for Zalo Desktop backup files.
+pub mod backup;
+/// Temporary local recovery of an authorized Desktop backup key.
+pub mod backup_recovery;
 pub mod call;
 pub mod chat;
 pub mod clock;
@@ -12,6 +16,8 @@ pub mod endpoints;
 pub mod feed;
 pub mod gui;
 pub mod history_sync;
+/// Location parsing, Web Mercator tile math, stitching, and cookieless tile fetching.
+pub mod location;
 pub mod logger;
 pub mod login;
 pub mod media;

@@ -578,53 +578,121 @@ pub(super) fn pick_native_folder_dialog_result(title: &str) -> FolderPick {
         }
     }
 }
+/// Deduplication window (seconds) so a single physical `Ctrl+V` / `Shift+Insert` press cannot
+/// fire twice across adjacent frames when Windows `GetAsyncKeyState` polling and `egui` keyboard
+/// / `Event::Paste` events arrive one frame apart (#220).
+const CLIPBOARD_PASTE_DEDUP_SECS: f64 = 0.25;
+
+/// Stateful gate unifying `egui` paste events and Windows `GetAsyncKeyState` edge polling without
+/// triggering duplicate pastes for one keypress.
+#[derive(Default)]
+pub(crate) struct ClipboardPasteGate {
+    was_win32_down: bool,
+    last_trigger_secs: Option<f64>,
+}
+
+impl ClipboardPasteGate {
+    /// Evaluate one frame's paste inputs using `egui`'s monotonic `now_secs` clock.
+    pub(crate) fn poll(
+        &mut self,
+        focused: bool,
+        now_secs: f64,
+        egui_paste: bool,
+        win32_down: Option<bool>,
+    ) -> bool {
+        let edge_triggered = if !focused {
+            self.was_win32_down = false;
+            false
+        } else if let Some(down) = win32_down {
+            let prev = self.was_win32_down;
+            self.was_win32_down = down;
+            down && !prev
+        } else {
+            false
+        };
+
+        if !(egui_paste || edge_triggered) {
+            return false;
+        }
+        if self.last_trigger_secs.is_some_and(|prev| {
+            now_secs >= prev && (now_secs - prev) < CLIPBOARD_PASTE_DEDUP_SECS
+        }) {
+            return false;
+        }
+        self.last_trigger_secs = Some(now_secs);
+        true
+    }
+}
+
+/// Check whether `egui`'s current frame input contains a non-repeat paste shortcut or `Event::Paste`.
+pub(crate) fn egui_paste_event_triggered(i: &egui::InputState) -> bool {
+    i.events.iter().any(|e| match e {
+        egui::Event::Key {
+            key: Key::V,
+            pressed: true,
+            repeat: false,
+            modifiers,
+            ..
+        } => modifiers.ctrl,
+        egui::Event::Key {
+            key: Key::Insert,
+            pressed: true,
+            repeat: false,
+            modifiers,
+            ..
+        } => modifiers.shift,
+        egui::Event::Paste(_) => true,
+        _ => false,
+    })
+}
+
 /// Detect `Ctrl+V` or `Shift+Insert` reliably on Windows even when `egui-winit` swallows `Key::V`
-/// because the system clipboard contains an image instead of UTF-8 text.
+/// because the system clipboard contains an image instead of UTF-8 text, while deduplicating
+/// cross-frame `GetAsyncKeyState` + `egui` paste triggers (#220).
 pub(super) fn is_clipboard_paste_triggered(ctx: &egui::Context) -> bool {
-    let egui_paste = ctx.input(|i| {
-        (i.modifiers.ctrl && i.key_pressed(Key::V))
-            || (i.modifiers.shift && i.key_pressed(Key::Insert))
-            || i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))
-    });
+    let (focused, now_secs, egui_paste) =
+        ctx.input(|i| (i.focused, i.time, egui_paste_event_triggered(i)));
+
+    static PASTE_GATE: std::sync::Mutex<ClipboardPasteGate> =
+        std::sync::Mutex::new(ClipboardPasteGate {
+            was_win32_down: false,
+            last_trigger_secs: None,
+        });
 
     #[cfg(target_os = "windows")]
-    {
+    let win32_down = if !focused {
+        None
+    } else {
         #[link(name = "user32")]
         extern "system" {
             fn GetAsyncKeyState(v_key: i32) -> i16;
         }
-        static WAS_PASTE_DOWN: std::sync::atomic::AtomicBool =
-            std::sync::atomic::AtomicBool::new(false);
-
-        let is_focused = ctx.input(|i| i.focused);
-        if !is_focused {
-            WAS_PASTE_DOWN.store(false, std::sync::atomic::Ordering::SeqCst);
-            return egui_paste;
-        }
-        let (win32_down, modifier_held) = unsafe {
-            let ctrl = (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0; // VK_CONTROL
-            let v_key = (GetAsyncKeyState(0x56) as u16 & 0x8000) != 0; // 'V'
-            let shift = (GetAsyncKeyState(0x10) as u16 & 0x8000) != 0; // VK_SHIFT
-            let ins = (GetAsyncKeyState(0x2D) as u16 & 0x8000) != 0; // VK_INSERT
+        let (down, modifier_held) = unsafe {
+            let ctrl = (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0;
+            let v_key = (GetAsyncKeyState(0x56) as u16 & 0x8000) != 0;
+            let shift = (GetAsyncKeyState(0x10) as u16 & 0x8000) != 0;
+            let ins = (GetAsyncKeyState(0x2D) as u16 & 0x8000) != 0;
             ((ctrl && v_key) || (shift && ins), ctrl || shift)
         };
         if modifier_held {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
-        let prev = WAS_PASTE_DOWN.swap(win32_down, std::sync::atomic::Ordering::SeqCst);
-        let edge_triggered = win32_down && !prev;
-        return egui_paste || edge_triggered;
-    }
+        Some(down)
+    };
 
     #[cfg(not(target_os = "windows"))]
-    {
-        egui_paste
+    let win32_down: Option<bool> = None;
+
+    match PASTE_GATE.lock() {
+        Ok(mut gate) => gate.poll(focused, now_secs, egui_paste, win32_down),
+        Err(_) => egui_paste,
     }
 }
 
 pub(super) fn finalize_clipboard_rgba_image(
     rgba: image::RgbaImage,
 ) -> Option<(std::path::PathBuf, u32, u32, egui::ColorImage)> {
+    static CLIPBOARD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let (width, height) = rgba.dimensions();
     if width == 0 || height == 0 {
         return None;
@@ -633,8 +701,9 @@ pub(super) fn finalize_clipboard_rgba_image(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
+    let seq = CLIPBOARD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path = crate::account_manager::ensure_media_cache_dir()
-        .join(format!("clipboard_{now_ms}.png"));
+        .join(format!("clipboard_{now_ms}_{seq}.png"));
     rgba.save(&path).ok()?;
 
     let thumb = if width > 240 || height > 240 {
@@ -2026,23 +2095,381 @@ fn photo_placeholder_status_label() -> &'static str {
     "Đang tải hình ảnh..."
 }
 
+pub(super) struct MapCacheState<'a> {
+    pub textures: &'a HashMap<String, TextureHandle>,
+    pub loading: &'a mut HashSet<String>,
+    pub failed: &'a mut HashMap<String, String>,
+}
+
+/// Default Slippy Map zoom level for inline chat bubble map previews.
+pub(super) const INLINE_MAP_ZOOM: u8 = 15;
+
+/// Paint a crisp vector red drop-pin whose bottom tip lands exactly at `tip`.
+pub(super) fn paint_map_pin(painter: &egui::Painter, tip: Pos2) {
+    painter.circle_filled(
+        Pos2::new(tip.x, tip.y + 1.5),
+        5.5,
+        Color32::from_rgba_unmultiplied(15, 23, 42, 72),
+    );
+    let head_center = Pos2::new(tip.x, tip.y - 16.0);
+    let radius = 9.5_f32;
+    let pin_red = Color32::from_rgb(239, 68, 68);
+    let pin_border = Color32::from_rgb(185, 28, 28);
+
+    let pointer = vec![
+        Pos2::new(head_center.x - radius * 0.78, head_center.y + radius * 0.45),
+        Pos2::new(head_center.x + radius * 0.78, head_center.y + radius * 0.45),
+        tip,
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        pointer,
+        pin_red,
+        Stroke::new(1.0_f32, pin_border),
+    ));
+    painter.circle_filled(head_center, radius, pin_red);
+    painter.circle_stroke(head_center, radius, Stroke::new(1.2_f32, pin_border));
+    painter.circle_filled(head_center, 3.6, Color32::WHITE);
+}
+
+/// Paint a stylized vector map grid backdrop used while tiles are loading or offline.
+pub(super) fn paint_map_fallback_grid(painter: &egui::Painter, rect: Rect, is_dark: bool) {
+    let (bg, minor_road, major_road, park) = if is_dark {
+        (
+            Color32::from_rgb(33, 41, 54),
+            Color32::from_rgb(47, 58, 74),
+            Color32::from_rgb(64, 79, 99),
+            Color32::from_rgba_unmultiplied(34, 90, 62, 110),
+        )
+    } else {
+        (
+            Color32::from_rgb(238, 242, 247),
+            Color32::from_rgb(218, 226, 236),
+            Color32::from_rgb(253, 230, 138),
+            Color32::from_rgba_unmultiplied(187, 247, 208, 150),
+        )
+    };
+    painter.rect_filled(rect, Rounding::same(8.0), bg);
+
+    let park_rect = Rect::from_min_size(
+        Pos2::new(
+            rect.left() + rect.width() * 0.08,
+            rect.top() + rect.height() * 0.14,
+        ),
+        Vec2::new(rect.width() * 0.24, rect.height() * 0.30),
+    );
+    painter.rect_filled(park_rect, Rounding::same(4.0), park);
+
+    let step = 28.0_f32;
+    let mut x = rect.left() + step;
+    while x < rect.right() {
+        painter.line_segment(
+            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+            Stroke::new(1.0_f32, minor_road),
+        );
+        x += step;
+    }
+    let mut y = rect.top() + step;
+    while y < rect.bottom() {
+        painter.line_segment(
+            [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+            Stroke::new(1.0_f32, minor_road),
+        );
+        y += step;
+    }
+    painter.line_segment(
+        [
+            Pos2::new(rect.left(), rect.center().y + 12.0),
+            Pos2::new(rect.right(), rect.center().y - 16.0),
+        ],
+        Stroke::new(3.0_f32, major_road),
+    );
+    painter.line_segment(
+        [
+            Pos2::new(rect.center().x - 24.0, rect.top()),
+            Pos2::new(rect.center().x + 18.0, rect.bottom()),
+        ],
+        Stroke::new(2.5_f32, major_road),
+    );
+}
+
+struct LocationCardStyle<'a> {
+    sender_label: &'a str,
+    time_label: &'a str,
+    pal: &'a ThemePalette,
+    text_col: Color32,
+    meta_col: Color32,
+    max_text_width: f32,
+}
+
+fn render_location_card(
+    ui: &mut egui::Ui,
+    loc: &crate::location::LocationData,
+    style: &LocationCardStyle<'_>,
+    map_cache: &mut MapCacheState<'_>,
+) -> Option<BubbleAction> {
+    let LocationCardStyle {
+        sender_label,
+        time_label,
+        pal,
+        text_col,
+        meta_col,
+        max_text_width,
+    } = *style;
+    let mut action = None;
+    let map_w = max_text_width.clamp(220.0, 300.0);
+    let map_h = (map_w * 0.56).clamp(136.0, 172.0);
+    let req_w = 300u32;
+    let req_h = 170u32;
+    let key =
+        crate::location::map_preview_cache_key(loc.lat, loc.lon, INLINE_MAP_ZOOM, req_w, req_h);
+
+    if !map_cache.textures.contains_key(&key)
+        && !map_cache.failed.contains_key(&key)
+        && map_cache.loading.insert(key.clone())
+    {
+        let sent = WORKER_TX.get().is_some_and(|tx| {
+            tx.send(WorkerCmd::FetchMapPreview {
+                key: key.clone(),
+                lat: loc.lat,
+                lon: loc.lon,
+                zoom: INLINE_MAP_ZOOM,
+                width: req_w,
+                height: req_h,
+            })
+            .is_ok()
+        });
+        if !sent {
+            map_cache.loading.remove(&key);
+            map_cache
+                .failed
+                .insert(key.clone(), "Kết nối nền không khả dụng".to_string());
+        }
+    }
+
+    let (map_rect, map_resp) = ui.allocate_exact_size(Vec2::new(map_w, map_h), Sense::click());
+    let painter = ui.painter().with_clip_rect(map_rect);
+    let rounding = Rounding::same(8.0);
+
+    let failed_err = map_cache.failed.get(&key).cloned();
+    if let Some(tex) = map_cache.textures.get(&key) {
+        painter.image(
+            tex.id(),
+            map_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        if map_resp.hovered() {
+            painter.rect_filled(
+                map_rect,
+                rounding,
+                Color32::from_rgba_unmultiplied(15, 23, 42, 24),
+            );
+        }
+        paint_map_pin(&painter, map_rect.center());
+
+        let attr_galley = ui.fonts(|f| {
+            f.layout_no_wrap(
+                "© OpenStreetMap".to_string(),
+                FontId::proportional(9.5),
+                Color32::from_rgb(30, 41, 59),
+            )
+        });
+        let pill_size = attr_galley.size() + Vec2::new(8.0, 4.0);
+        let pill_rect = Rect::from_min_size(
+            Pos2::new(
+                map_rect.right() - pill_size.x - 4.0,
+                map_rect.bottom() - pill_size.y - 4.0,
+            ),
+            pill_size,
+        );
+        painter.rect_filled(
+            pill_rect,
+            Rounding::same(4.0),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 205),
+        );
+        painter.galley(
+            pill_rect.min + Vec2::new(4.0, 2.0),
+            attr_galley,
+            Color32::from_rgb(30, 41, 59),
+        );
+    } else {
+        paint_map_fallback_grid(&painter, map_rect, pal.is_dark);
+        paint_map_pin(&painter, map_rect.center() - Vec2::new(0.0, 8.0));
+        let status_text = if failed_err.is_some() {
+            "Không tải được bản đồ"
+        } else {
+            "Đang tải bản đồ…"
+        };
+        let badge_galley = ui.fonts(|f| {
+            f.layout_no_wrap(
+                status_text.to_string(),
+                FontId::proportional(11.0),
+                Color32::WHITE,
+            )
+        });
+        let badge_size = badge_galley.size() + Vec2::new(14.0, 6.0);
+        let badge_rect = Rect::from_center_size(
+            Pos2::new(map_rect.center().x, map_rect.bottom() - 18.0),
+            badge_size,
+        );
+        painter.rect_filled(
+            badge_rect,
+            Rounding::same(10.0),
+            Color32::from_rgba_unmultiplied(15, 23, 42, 185),
+        );
+        painter.galley(
+            badge_rect.min + Vec2::new(7.0, 3.0),
+            badge_galley,
+            Color32::WHITE,
+        );
+    }
+
+    painter.rect_stroke(map_rect, rounding, Stroke::new(1.0_f32, pal.border));
+
+    if map_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if map_resp.clicked() {
+        action = Some(BubbleAction::OpenMapPopup {
+            lat: loc.lat,
+            lon: loc.lon,
+            title: loc.label.clone(),
+            address: loc.address.clone(),
+            sender: sender_label.to_string(),
+            time: time_label.to_string(),
+        });
+    }
+
+    ui.add_space(6.0);
+
+    let title_str = loc
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Vị trí được chia sẻ");
+    ui.label(
+        RichText::new(format!("{} {title_str}", lucide::PIN))
+            .size(13.5)
+            .strong()
+            .color(text_col),
+    );
+    if let Some(addr) = loc
+        .address
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != title_str)
+    {
+        ui.label(RichText::new(addr).size(12.0).color(meta_col));
+    }
+    let coords_text = crate::location::format_coords(loc.lat, loc.lon);
+    ui.label(
+        RichText::new(format!("Tọa độ ({coords_text})"))
+            .size(12.0)
+            .color(meta_col),
+    );
+
+    ui.add_space(5.0);
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+        if ui
+            .small_button(format!("{} Mở rộng", lucide::SEARCH))
+            .clicked()
+        {
+            action = Some(BubbleAction::OpenMapPopup {
+                lat: loc.lat,
+                lon: loc.lon,
+                title: loc.label.clone(),
+                address: loc.address.clone(),
+                sender: sender_label.to_string(),
+                time: time_label.to_string(),
+            });
+        }
+        if ui
+            .small_button(format!("{} Google Maps", lucide::EXTERNAL_LINK))
+            .clicked()
+        {
+            let _ = open_external_url(&crate::location::google_maps_url(loc.lat, loc.lon));
+        }
+        if ui
+            .small_button(format!("{} Sao chép", lucide::COPY))
+            .clicked()
+        {
+            ui.ctx().copy_text(coords_text.clone());
+        }
+        if failed_err.is_some()
+            && ui
+                .small_button(format!("{} Thử tải lại", lucide::REFRESH))
+                .clicked()
+        {
+            map_cache.failed.remove(&key);
+            if map_cache.loading.insert(key.clone()) {
+                let sent = WORKER_TX.get().is_some_and(|tx| {
+                    tx.send(WorkerCmd::FetchMapPreview {
+                        key: key.clone(),
+                        lat: loc.lat,
+                        lon: loc.lon,
+                        zoom: INLINE_MAP_ZOOM,
+                        width: req_w,
+                        height: req_h,
+                    })
+                    .is_ok()
+                });
+                if !sent {
+                    map_cache.loading.remove(&key);
+                    map_cache
+                        .failed
+                        .insert(key.clone(), "Kết nối nền không khả dụng".to_string());
+                }
+            }
+        }
+    });
+
+    action
+}
+
+pub(super) struct MessageBodyOpts<'a> {
+    pub thread_name: &'a str,
+    pub pal: &'a ThemePalette,
+    pub outgoing: bool,
+    pub max_text_width: f32,
+    pub preview: Option<&'a str>,
+    pub preview_loading: bool,
+    pub preview_error: Option<&'a str>,
+    pub md: MdOptions,
+}
+
+pub(super) struct MessageBodyMedia<'a, 'b> {
+    pub sticker_textures: &'a HashMap<String, TextureHandle>,
+    pub loading_stickers: &'b mut HashSet<String>,
+    pub failed_stickers: &'a HashMap<String, (u8, std::time::Instant)>,
+    pub emoji_textures: &'a HashMap<String, TextureHandle>,
+    pub album: &'a [(usize, &'a ChatMessage)],
+}
+
 pub(super) fn render_message_body(
     ui: &mut egui::Ui,
     msg: &ChatMessage,
-    thread_name: &str,
-    pal: &ThemePalette,
-    outgoing: bool,
-    max_text_width: f32,
-    sticker_textures: &HashMap<String, TextureHandle>,
-    loading_stickers: &mut HashSet<String>,
-    emoji_textures: &HashMap<String, TextureHandle>,
-    album: &[(usize, &ChatMessage)],
-    failed_stickers: &HashMap<String, (u8, std::time::Instant)>,
-    preview: Option<&str>,
-    preview_loading: bool,
-    preview_error: Option<&str>,
-    md: MdOptions,
+    opts: &MessageBodyOpts<'_>,
+    media: &mut MessageBodyMedia<'_, '_>,
+    map_cache: &mut MapCacheState<'_>,
 ) -> Option<BubbleAction> {
+    let MessageBodyOpts {
+        thread_name,
+        pal,
+        outgoing,
+        max_text_width,
+        preview,
+        preview_loading,
+        preview_error,
+        md,
+    } = *opts;
+    let sticker_textures = media.sticker_textures;
+    let loading_stickers = &mut *media.loading_stickers;
+    let failed_stickers = media.failed_stickers;
+    let emoji_textures = media.emoji_textures;
+    let album = media.album;
     let mut body_action = None;
     let (text_col, meta_col) = if outgoing {
         (pal.bubble_out_text, pal.bubble_out_meta)
@@ -2173,7 +2600,7 @@ pub(super) fn render_message_body(
             if let Some(tex) = sticker_textures.get(&key) {
                 crate::gui::mark_texture_used(&key);
                 let [tw, th] = tex.size();
-                if tw <= 2 || th <= 2 {
+                if (tw <= 2 || th <= 2) && !thumb_url.starts_with("backup-media:") {
                     // Expired or empty tombstone image on Zalo CDN (e.g. 1x1 jpeg)
                     let ph_w = max_text_width.min(260.0).max(110.0);
                     let ph_frame = egui::Frame::none()
@@ -2304,7 +2731,21 @@ pub(super) fn render_message_body(
                     text_col.linear_multiply(0.45),
                 );
                 let clipped = ui.painter().with_clip_rect(rect.shrink(6.0));
-                if exhausted {
+                if exhausted && thumb_url.starts_with("backup-media:") {
+                    clipped.text(
+                        rect.center() + Vec2::new(0.0, 12.0),
+                        egui::Align2::CENTER_CENTER,
+                        "Lưu tệp ảnh đã khôi phục",
+                        FontId::proportional(12.0),
+                        pal.link_text,
+                    );
+                    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        body_action = Some(BubbleAction::SaveMedia {
+                            url: open_target,
+                            file_name: title_label,
+                        });
+                    }
+                } else if exhausted {
                     clipped.text(
                         rect.center() + Vec2::new(0.0, 10.0),
                         egui::Align2::CENTER_CENTER,
@@ -2412,6 +2853,48 @@ pub(super) fn render_message_body(
 
     // Compact structured cards for Location, Contact, Poll/Vote, and Album messages.
     let card_text = strip_recall_prefix(trimmed_text);
+    if let Some(loc) = msg
+        .resolved_location()
+        .filter(|_| extract_oa_card_view(msg).is_none())
+    {
+        let display_text = if let Some(stripped) = msg.text.strip_prefix("[Đã thu hồi] ") {
+            stripped
+        } else {
+            &msg.text
+        };
+        let trimmed_display = display_text.trim();
+        let coords = crate::location::format_coords(loc.lat, loc.lon);
+        let has_extra_text = !trimmed_display.is_empty()
+            && trimmed_display != "[Vị trí]"
+            && trimmed_display != loc.summary_text()
+            && trimmed_display != format!("Tọa độ ({coords})");
+        let mut mention_action = None;
+        if has_extra_text {
+            let shown = crate::chat::text_emoticons_to_emoji(display_text);
+            let clicked = with_mention_names(msg, display_text, || {
+                render_chat_markdown_block_opts(ui, &shown, text_col, pal, md.enabled, md.zalo_bold)
+            });
+            mention_action = clicked.map(|name| BubbleAction::OpenMentionProfile { name });
+            ui.add_space(6.0);
+        }
+        let sender_label = if outgoing {
+            "Tôi"
+        } else if !msg.sender.trim().is_empty() {
+            msg.sender.as_str()
+        } else {
+            thread_name
+        };
+        let card_style = LocationCardStyle {
+            sender_label,
+            time_label: &msg.time,
+            pal,
+            text_col,
+            meta_col,
+            max_text_width,
+        };
+        let map_action = render_location_card(ui, &loc, &card_style, map_cache);
+        return map_action.or(mention_action);
+    }
     if msg.kind == crate::message_model::MessageKind::Location
         || card_text.starts_with("[Vị trí]")
     {
@@ -3387,13 +3870,8 @@ pub(super) fn classify_attachment(msg: &crate::chat::ChatMessage) -> Option<Atta
         trimmed,
         msg.link_url.as_deref().unwrap_or_default(),
     );
-    let ext = name
-        .rsplit('.')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    if ext.is_empty() || ext == name.to_ascii_lowercase() {
+    let ext = crate::chat::attachment_file_extension(&name);
+    if ext.is_empty() {
         return Some(AttachmentKind::GenericFile);
     }
     if crate::chat::is_video_file_extension(&ext) {
@@ -3451,6 +3929,36 @@ fn render_attachment_card(
     preview_loading: bool,
     preview_error: Option<&str>,
 ) -> Option<BubbleAction> {
+    if let Some(url) = &msg.backup_media_ref {
+        if kind == AttachmentKind::Image {
+            return render_image_file_card(
+                ui,
+                msg,
+                file_name,
+                text_col,
+                pal,
+                max_text_width,
+                sticker_textures,
+                loading_stickers,
+                failed_stickers,
+                preview,
+                preview_loading,
+                preview_error,
+            );
+        }
+        return ui.button(format!("Lưu tệp đã khôi phục: {file_name}")).clicked().then(|| {
+            if kind == AttachmentKind::Video {
+                return BubbleAction::SaveMedia {
+                    url: url.clone(),
+                    file_name: file_name.to_string(),
+                };
+            }
+            BubbleAction::DownloadFile {
+                url: url.clone(),
+                file_name: file_name.to_string(),
+            }
+        });
+    }
     match kind {
         AttachmentKind::Image => render_image_file_card(
             ui,
@@ -3512,15 +4020,15 @@ fn render_image_file_card(
     preview_loading: bool,
     preview_error: Option<&str>,
 ) -> Option<BubbleAction> {
-    let preview_url = msg
-        .link_thumb
-        .as_deref()
-        .filter(|u| !u.is_empty() && !u.to_ascii_lowercase().contains("/renewmedia"))
-        .or_else(|| {
-            msg.link_url
-                .as_deref()
-                .filter(|u| !u.is_empty() && !u.to_ascii_lowercase().contains("/renewmedia"))
-        });
+    let local_url = msg.backup_media_ref.as_deref();
+    let preview_url = local_url.filter(|url| {
+        !crate::gui::is_sticker_fetch_exhausted(failed_stickers, &crate::gui::thumb_cache_key(url))
+    }).or_else(|| {
+        [msg.link_thumb.as_deref(), msg.link_url.as_deref()]
+            .into_iter()
+            .flatten()
+            .find(|u| !u.is_empty() && !u.to_ascii_lowercase().contains("/renewmedia"))
+    });
 
     if let Some(url) = preview_url {
         let key = crate::gui::thumb_cache_key(url);
@@ -3533,7 +4041,7 @@ fn render_image_file_card(
         );
         let tex = sticker_textures.get(&key).filter(|t| {
             let [tw, th] = t.size();
-            tw > 2 && th > 2
+            url.starts_with("backup-media:") || (tw > 2 && th > 2)
         });
         if tex.is_some() {
             crate::gui::mark_texture_used(&key);
@@ -3542,8 +4050,9 @@ fn render_image_file_card(
         if tex.is_some() || loading {
             let (thumb_w, thumb_h) = image_file_preview_size(max_text_width);
             let full_url = msg
-                .link_url
+                .backup_media_ref
                 .as_deref()
+                .or(msg.link_url.as_deref())
                 .filter(|u| !u.is_empty() && !u.to_ascii_lowercase().contains("/renewmedia"))
                 .unwrap_or(url)
                 .to_string();
@@ -3677,7 +4186,7 @@ fn render_image_file_card(
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text("Tải ảnh về máy (thư mục Downloads)");
                     if save_resp.clicked() {
-                        if let Some(dl_url) = msg.link_url.as_deref().filter(|u| !u.is_empty()) {
+                        if let Some(dl_url) = attachment_download_target(msg) {
                             action = Some(BubbleAction::SaveMedia {
                                 url: dl_url.to_string(),
                                 file_name: file_name.to_string(),
@@ -4058,12 +4567,7 @@ fn render_voice_card(
 /// Extensions whose text can be extracted in-app (matches `doc_preview::extract_text`).
 pub(super) fn previewable_ext(file_name: &str) -> bool {
     matches!(
-        file_name
-            .rsplit('.')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase()
-            .as_str(),
+        crate::chat::attachment_file_extension(file_name).as_str(),
         "pdf"
             | "doc"
             | "docx"
@@ -4139,15 +4643,7 @@ fn render_doc_card(
             )
             .on_hover_text(file_name);
 
-            let ext = if file_name.contains('.') {
-                file_name
-                    .rsplit('.')
-                    .next()
-                    .unwrap_or_default()
-                    .to_ascii_uppercase()
-            } else {
-                String::new()
-            };
+            let ext = crate::chat::attachment_file_extension(file_name).to_ascii_uppercase();
             let meta = if ext.is_empty() {
                 kind_label.to_string()
             } else {
@@ -4216,7 +4712,7 @@ fn render_doc_card(
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text("Tải và lưu tập tin về máy tính");
         if save_resp.clicked() {
-            if let Some(url) = msg.link_url.as_deref().filter(|u| !u.is_empty()) {
+            if let Some(url) = attachment_download_target(msg) {
                 action = Some(BubbleAction::DownloadFile {
                     url: url.to_string(),
                     file_name: file_name.to_string(),
@@ -4358,8 +4854,18 @@ pub(super) fn is_zalo_file_or_video_message(msg: &ChatMessage) -> bool {
         })
 }
 
+pub(super) fn attachment_download_target(msg: &ChatMessage) -> Option<&str> {
+    [msg.backup_media_ref.as_deref(), msg.link_url.as_deref()]
+        .into_iter()
+        .flatten()
+        .find(|url| !url.is_empty())
+}
+
 /// Full-size URL the image viewer opens for a photo message (falls back to the thumb).
 pub(super) fn photo_open_target(msg: &ChatMessage, thumb_url: &str) -> String {
+    if let Some(url) = &msg.backup_media_ref {
+        return url.clone();
+    }
     msg.link_url
         .as_deref()
         .filter(|u| !u.is_empty() && crate::chat::is_safe_external_image_url(u))
@@ -4369,6 +4875,13 @@ pub(super) fn photo_open_target(msg: &ChatMessage, thumb_url: &str) -> String {
 }
 
 pub(super) fn photo_primary_url(msg: &ChatMessage) -> Option<&str> {
+    if let Some(url) = msg
+        .backup_media_ref
+        .as_deref()
+        .filter(|_| matches!(classify_attachment(msg), None | Some(AttachmentKind::Image)))
+    {
+        return Some(url);
+    }
     if let Some(th) = msg
         .link_thumb
         .as_deref()
@@ -4617,12 +5130,7 @@ fn render_photo_album_grid(
                     key.clone(),
                     thumb_url.to_string(),
                 );
-                let open_target = m
-                    .link_url
-                    .as_deref()
-                    .filter(|u| !u.is_empty() && crate::chat::is_zalo_photo_cdn_url(u))
-                    .unwrap_or(thumb_url)
-                    .to_string();
+                let open_target = photo_open_target(m, thumb_url);
                 let size = Vec2::splat(tile);
                 let is_exhausted = !sticker_textures.contains_key(&key)
                     && crate::gui::is_sticker_fetch_exhausted(failed_stickers, &key);
@@ -4702,7 +5210,7 @@ fn render_photo_album_grid(
                 if save_clicked {
                     action = Some(BubbleAction::SaveMedia {
                         url: open_target,
-                        file_name: "Hình ảnh".to_string(),
+                        file_name: m.link_title.clone().unwrap_or_else(|| "Hình ảnh".into()),
                     });
                 } else if open_clicked {
                     if is_exhausted {
@@ -4735,7 +5243,10 @@ fn render_photo_album_grid(
 }
 
 pub(super) fn is_zalo_photo_message(msg: &ChatMessage) -> bool {
-    if is_sticker_message(msg).is_some() || is_zalo_file_or_video_message(msg) {
+    if msg.kind == crate::message_model::MessageKind::Location
+        || is_sticker_message(msg).is_some()
+        || is_zalo_file_or_video_message(msg)
+    {
         return false;
     }
     // msgType photo là authoritative (#118): server đã bảo đây là ảnh thì render
@@ -4898,6 +5409,7 @@ pub(super) fn render_chat_bubble(
     sticker_textures: &HashMap<String, TextureHandle>,
     loading_stickers: &mut HashSet<String>,
     failed_stickers: &HashMap<String, (u8, std::time::Instant)>,
+    map_cache: &mut MapCacheState<'_>,
     emoji_textures: &HashMap<String, TextureHandle>,
     idx: usize,
     album: &[(usize, &ChatMessage)],
@@ -4935,15 +5447,27 @@ pub(super) fn render_chat_bubble(
             extract_oa_card_view(msg)
         };
     let is_oa_card = oa_card_opt.is_some();
+    let is_location_card = !suppress_cards
+        && !has_sticker
+        && !is_call_card
+        && !is_photo_card
+        && !is_file_card
+        && !is_oa_card
+        && msg.resolved_location().is_some();
     let has_link_card = !suppress_cards
         && !has_sticker
         && !is_call_card
         && !is_photo_card
         && !is_file_card
         && !is_oa_card
+        && !is_location_card
         && extract_message_link_view(msg).is_some();
-    let has_interactive_card =
-        is_call_card || is_oa_card || has_link_card || is_photo_card || is_file_card;
+    let has_interactive_card = is_call_card
+        || is_oa_card
+        || is_location_card
+        || has_link_card
+        || is_photo_card
+        || is_file_card;
 
     let show_timestamp = !msg.time.is_empty()
         && (!next_same_sender
@@ -5023,6 +5547,8 @@ pub(super) fn render_chat_bubble(
             oa_card_has_banner(oa_card),
             !oa_card.items.is_empty(),
         )
+    } else if is_location_card {
+        max_text_width.min(280.0).max(220.0_f32.min(max_text_width))
     } else if is_photo_card && album.len() >= 2 {
         album_rendered_width(album.len(), max_text_width)
     } else if is_photo_card {
@@ -5332,22 +5858,29 @@ pub(super) fn render_chat_bubble(
                                 loading_stickers,
                                 failed_stickers,
                             ) {
-                                card_action = render_message_body(
-                                    ui,
-                                    msg,
+                                let body_opts = MessageBodyOpts {
                                     thread_name,
                                     pal,
-                                    true,
-                                    content_width,
-                                    sticker_textures,
-                                    loading_stickers,
-                                    emoji_textures,
-                                    album,
-                                    failed_stickers,
+                                    outgoing: true,
+                                    max_text_width: content_width,
                                     preview,
                                     preview_loading,
                                     preview_error,
                                     md,
+                                };
+                                let mut body_media = MessageBodyMedia {
+                                    sticker_textures,
+                                    loading_stickers,
+                                    failed_stickers,
+                                    emoji_textures,
+                                    album,
+                                };
+                                card_action = render_message_body(
+                                    ui,
+                                    msg,
+                                    &body_opts,
+                                    &mut body_media,
+                                    map_cache,
                                 );
                             }
                             render_translation(ui, msg, pal);
@@ -5566,22 +6099,29 @@ pub(super) fn render_chat_bubble(
                                 loading_stickers,
                                 failed_stickers,
                             ) {
-                                card_action = render_message_body(
-                                    ui,
-                                    msg,
+                                let body_opts = MessageBodyOpts {
                                     thread_name,
                                     pal,
-                                    false,
-                                    content_width,
-                                    sticker_textures,
-                                    loading_stickers,
-                                    emoji_textures,
-                                    album,
-                                    failed_stickers,
+                                    outgoing: false,
+                                    max_text_width: content_width,
                                     preview,
                                     preview_loading,
                                     preview_error,
                                     md,
+                                };
+                                let mut body_media = MessageBodyMedia {
+                                    sticker_textures,
+                                    loading_stickers,
+                                    failed_stickers,
+                                    emoji_textures,
+                                    album,
+                                };
+                                card_action = render_message_body(
+                                    ui,
+                                    msg,
+                                    &body_opts,
+                                    &mut body_media,
+                                    map_cache,
                                 );
                             }
                             render_translation(ui, msg, pal);
@@ -5688,6 +6228,14 @@ pub(super) enum BubbleAction {
         tex_key: String,
         full_url: String,
         title: String,
+        sender: String,
+        time: String,
+    },
+    OpenMapPopup {
+        lat: f64,
+        lon: f64,
+        title: Option<String>,
+        address: Option<String>,
         sender: String,
         time: String,
     },
@@ -5832,16 +6380,14 @@ fn compute_context_menu_metrics(msg: &ChatMessage, now_ms: i64) -> ContextMenuMe
     if !vanished && is_zalo_photo_message(msg) && photo_primary_url(msg).is_some() {
         rows += 2;
     }
-    if !vanished && is_zalo_file_or_video_message(msg) {
-        if msg.link_url.as_deref().is_some_and(|u| !u.is_empty()) {
-            if matches!(
-                classify_attachment(msg),
-                Some(AttachmentKind::Voice | AttachmentKind::Audio)
-            ) {
-                rows += 1;
-            }
+    if !vanished && is_zalo_file_or_video_message(msg) && attachment_download_target(msg).is_some() {
+        if msg.link_url.as_deref().is_some_and(|url| !url.is_empty()) && matches!(
+            classify_attachment(msg),
+            Some(AttachmentKind::Voice | AttachmentKind::Audio)
+        ) {
             rows += 1;
         }
+        rows += 1;
     }
     if crate::chat::can_edit_message(msg, now_ms) {
         rows += 1;
@@ -6159,6 +6705,47 @@ pub(super) fn bubble_context_menu(
                         ui.ctx().copy_text(msg.text.clone());
                         close_menu = true;
                     }
+                    if !vanished {
+                        if let Some(loc) = msg.resolved_location() {
+                            if menu_item(ui, lucide::GLOBE, "Xem bản đồ phóng to", pal.text_primary)
+                                .clicked()
+                            {
+                                action = Some(BubbleAction::OpenMapPopup {
+                                    lat: loc.lat,
+                                    lon: loc.lon,
+                                    title: loc.label.clone(),
+                                    address: loc.address.clone(),
+                                    sender: if msg.is_outgoing {
+                                        "Tôi".to_string()
+                                    } else {
+                                        _display_sender.to_string()
+                                    },
+                                    time: msg.time.clone(),
+                                });
+                                close_menu = true;
+                            }
+                            if menu_item(
+                                ui,
+                                lucide::EXTERNAL_LINK,
+                                "Mở trên Google Maps",
+                                pal.text_primary,
+                            )
+                            .clicked()
+                            {
+                                let _ = open_external_url(&crate::location::google_maps_url(
+                                    loc.lat, loc.lon,
+                                ));
+                                close_menu = true;
+                            }
+                            if menu_item(ui, lucide::COPY, "Sao chép tọa độ", pal.text_primary)
+                                .clicked()
+                            {
+                                ui.ctx()
+                                    .copy_text(crate::location::format_coords(loc.lat, loc.lon));
+                                close_menu = true;
+                            }
+                        }
+                    }
                     // dịch"; đang pending → disable; còn lại chọn nguồn
                     // ("Tự động" = heuristic; Latin ngoài en nên chọn tay vì
                     // MyMemory autodetect không đáng tin).
@@ -6253,11 +6840,7 @@ pub(super) fn bubble_context_menu(
                             {
                                 action = Some(BubbleAction::OpenImagePopup {
                                     tex_key: crate::gui::thumb_cache_key(thumb_url),
-                                    full_url: msg
-                                        .link_url
-                                        .clone()
-                                        .filter(|u| !u.is_empty())
-                                        .unwrap_or_else(|| thumb_url.to_string()),
+                                    full_url: photo_open_target(msg, thumb_url),
                                     title: msg
                                         .link_title
                                         .clone()
@@ -6280,11 +6863,7 @@ pub(super) fn bubble_context_menu(
                                 .clicked()
                             {
                                 action = Some(BubbleAction::SaveMedia {
-                                    url: msg
-                                        .link_url
-                                        .clone()
-                                        .filter(|u| !u.is_empty())
-                                        .unwrap_or_else(|| thumb_url.to_string()),
+                                    url: photo_open_target(msg, thumb_url),
                                     file_name: msg.link_title.clone().unwrap_or_default(),
                                 });
                                 close_menu = true;
@@ -6294,29 +6873,31 @@ pub(super) fn bubble_context_menu(
 
                     // 7. Nếu là file / video / voice: Lưu tập tin (+ Nghe thoại cho voice)
                     if !vanished && is_zalo_file_or_video_message(msg) {
-                        if let Some(url) = msg.link_url.as_deref().filter(|u| !u.is_empty()) {
+                        if let Some(url) = attachment_download_target(msg) {
                             let resolved_name = crate::chat::resolve_attachment_file_name(
                                 msg.link_title.as_deref(),
                                 msg.text.trim(),
-                                url,
+                                msg.link_url.as_deref().unwrap_or_default(),
                             );
                             let label = if resolved_name.chars().count() > 18 {
                                 format!("Lưu \"{}…\"", truncate_chars(&resolved_name, 16))
                             } else {
                                 format!("Lưu \"{resolved_name}\"")
                             };
-                            if matches!(
-                                classify_attachment(msg),
-                                Some(AttachmentKind::Voice | AttachmentKind::Audio)
-                            ) && menu_item(ui, lucide::MIC, "Nghe tin nhắn thoại", pal.text_primary)
-                                .clicked()
-                            {
-                                action = Some(BubbleAction::PlayVoice {
-                                    url: url.to_string(),
-                                    file_name: resolved_name.clone(),
-                                    msg_id: msg.id.clone(),
-                                });
-                                close_menu = true;
+                            if let Some(remote_url) = msg.link_url.as_deref().filter(|u| !u.is_empty()) {
+                                if matches!(
+                                    classify_attachment(msg),
+                                    Some(AttachmentKind::Voice | AttachmentKind::Audio)
+                                ) && menu_item(ui, lucide::MIC, "Nghe tin nhắn thoại", pal.text_primary)
+                                    .clicked()
+                                {
+                                    action = Some(BubbleAction::PlayVoice {
+                                        url: remote_url.to_string(),
+                                        file_name: resolved_name.clone(),
+                                        msg_id: msg.id.clone(),
+                                    });
+                                    close_menu = true;
+                                }
                             }
                             // Photos and videos go to the OS Downloads folder; other files keep
                             // the configurable per-account download folder.
@@ -6612,6 +7193,13 @@ pub(super) fn resolve_quote_view(
                 classify_attachment(t) == Some(AttachmentKind::Video)
                     || t.kind == crate::message_model::MessageKind::Video
             }));
+    let image_target = quoted_target.filter(|target| {
+        target.backup_media_ref.is_none()
+            || matches!(
+                classify_attachment(target),
+                None | Some(AttachmentKind::Image | AttachmentKind::Video)
+            )
+    });
     let thumb_url = if is_recalled_quote {
         None
     } else {
@@ -6624,7 +7212,7 @@ pub(super) fn resolve_quote_view(
                     .map(str::to_string)
             })
             .or_else(|| {
-                quoted_target.and_then(|target| {
+                image_target.and_then(|target| {
                     photo_primary_url(target)
                         .map(str::to_string)
                         .or_else(|| target.link_thumb.clone().filter(|u| !u.is_empty()))
@@ -6634,7 +7222,7 @@ pub(super) fn resolve_quote_view(
     let thumb_fallback_url = if is_recalled_quote {
         None
     } else {
-        quoted_target
+        image_target
             .and_then(|t| t.link_url.as_deref())
             .filter(|u| {
                 !u.is_empty()
@@ -7244,4 +7832,227 @@ pub(super) fn render_reactions(
     });
 
     action
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    #[test]
+    fn doc_preview_card_shows_limit_error_and_opens_next_document() {
+        let ctx = egui::Context::default();
+        let palette = ThemePalette::dark();
+        let msg = ChatMessage {
+            id: "preview-message".to_string(),
+            ..Default::default()
+        };
+
+        let render = |events, preview, error| {
+            let mut action = None;
+            let output = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        action = render_doc_card(
+                            ui,
+                            &msg,
+                            AttachmentKind::Word,
+                            "example.docx",
+                            Color32::WHITE,
+                            &palette,
+                            preview,
+                            false,
+                            error,
+                        );
+                    });
+                },
+            );
+            (output, action)
+        };
+        let find_text = |output: &egui::FullOutput, text: &str| {
+            output.shapes.iter().find_map(|clip| match &clip.shape {
+                egui::Shape::Text(shape) if shape.galley.text() == text => {
+                    Some(shape.pos + shape.galley.rect.center().to_vec2())
+                }
+                _ => None,
+            })
+        };
+
+        let (failed, _) = render(vec![], None, Some("File quá lớn để xem trước"));
+        assert!(find_text(&failed, "Lỗi: File quá lớn để xem trước").is_some());
+
+        let (ready, _) = render(vec![], Some("Hello"), None);
+        assert!(find_text(&ready, "Hello").is_some());
+        let button = find_text(&ready, "Xem đầy đủ").unwrap();
+        let click = |pressed| egui::Event::PointerButton {
+            pos: button,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (_, action) = render(
+            vec![egui::Event::PointerMoved(button), click(true), click(false)],
+            Some("Hello"),
+            None,
+        );
+        assert!(matches!(
+            action,
+            Some(BubbleAction::OpenDocViewer { msg_id, file_name })
+                if msg_id == "preview-message" && file_name == "example.docx"
+        ));
+    }
+
+    #[test]
+    fn clipboard_paste_gate_deduplicates_win32_edge_then_egui_paste() {
+        let mut gate = ClipboardPasteGate::default();
+        assert!(gate.poll(true, 10.000, false, Some(true)));
+        assert!(!gate.poll(true, 10.016, true, Some(true)));
+        assert!(!gate.poll(true, 10.032, true, Some(false)));
+    }
+
+    #[test]
+    fn clipboard_paste_gate_deduplicates_egui_paste_then_win32_edge() {
+        let mut gate = ClipboardPasteGate::default();
+        assert!(gate.poll(true, 20.000, true, Some(false)));
+        assert!(!gate.poll(true, 20.016, false, Some(true)));
+        assert!(!gate.poll(true, 20.050, false, Some(true)));
+    }
+
+    #[test]
+    fn clipboard_paste_gate_allows_second_deliberate_paste_after_window() {
+        let mut gate = ClipboardPasteGate::default();
+        assert!(gate.poll(true, 30.000, false, Some(true)));
+        assert!(!gate.poll(true, 30.016, true, Some(true)));
+        assert!(!gate.poll(true, 30.100, false, Some(false)));
+        assert!(gate.poll(true, 30.300, false, Some(true)));
+    }
+
+    #[test]
+    fn clipboard_paste_gate_resets_win32_edge_when_unfocused() {
+        let mut gate = ClipboardPasteGate::default();
+        assert!(gate.poll(true, 40.000, false, Some(true)));
+        assert!(!gate.poll(false, 40.100, false, None));
+        assert!(gate.poll(true, 40.400, false, Some(true)));
+    }
+
+    #[test]
+    fn clipboard_paste_ignores_key_repeat_events() {
+        let ctx = egui::Context::default();
+        let ctrl_v = |repeat| egui::Event::Key {
+            key: Key::V,
+            physical_key: Some(Key::V),
+            pressed: true,
+            repeat,
+            modifiers: egui::Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        };
+        let mut first = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                focused: true,
+                time: Some(50.0),
+                events: vec![ctrl_v(false)],
+                ..Default::default()
+            },
+            |ctx| {
+                first = ctx.input(egui_paste_event_triggered);
+            },
+        );
+        assert!(first, "initial Ctrl+V press must trigger");
+
+        let mut repeated = true;
+        let _ = ctx.run(
+            egui::RawInput {
+                focused: true,
+                time: Some(50.4),
+                events: vec![ctrl_v(true)],
+                ..Default::default()
+            },
+            |ctx| {
+                repeated = ctx.input(egui_paste_event_triggered);
+            },
+        );
+        assert!(!repeated, "OS key-repeat Ctrl+V must not re-trigger paste");
+    }
+
+    #[test]
+    fn classify_and_preview_doc_handles_size_suffixed_outgoing_titles() {
+        let pdf_msg = ChatMessage {
+            id: "pdf-1".to_string(),
+            text: "[Tập tin] Flight Booking CTA Preference Test Report.pdf".to_string(),
+            kind: crate::message_model::MessageKind::File,
+            link_url: Some("https://cdn.example.com/flight.pdf".to_string()),
+            link_title: Some("Flight Booking CTA Preference Test Report.pdf (183.1 KB)".to_string()),
+            link_src: Some("Tập tin Zalo".to_string()),
+            ..Default::default()
+        };
+        assert!(matches!(classify_attachment(&pdf_msg), Some(AttachmentKind::Pdf)));
+
+        let ppt_msg = ChatMessage {
+            id: "ppt-1".to_string(),
+            text: "[Tập tin] 4B-Trees2.ppt".to_string(),
+            kind: crate::message_model::MessageKind::File,
+            link_url: Some("https://cdn.example.com/trees.ppt".to_string()),
+            link_title: Some("4B-Trees2.ppt (1.4 MB)".to_string()),
+            link_src: Some("Tập tin Zalo".to_string()),
+            ..Default::default()
+        };
+        assert!(matches!(classify_attachment(&ppt_msg), Some(AttachmentKind::PowerPoint)));
+
+        assert!(previewable_ext("Flight Booking CTA Preference Test Report.pdf"));
+        assert!(previewable_ext("Flight Booking CTA Preference Test Report.pdf (183.1 KB)"));
+        assert!(previewable_ext("4B-Trees2.ppt"));
+        assert!(previewable_ext("4B-Trees2.ppt (1.4 MB)"));
+        assert!(!previewable_ext("pdf"));
+
+        let resolved_ppt = crate::chat::resolve_attachment_file_name(
+            ppt_msg.link_title.as_deref(),
+            &ppt_msg.text,
+            ppt_msg.link_url.as_deref().unwrap_or_default(),
+        );
+        assert_eq!(resolved_ppt, "4B-Trees2.ppt");
+
+        let ctx = egui::Context::default();
+        let palette = ThemePalette::dark();
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_doc_card(
+                    ui,
+                    &ppt_msg,
+                    classify_attachment(&ppt_msg).expect("classified ppt"),
+                    &resolved_ppt,
+                    Color32::WHITE,
+                    &palette,
+                    None,
+                    false,
+                    None,
+                );
+            });
+        });
+        let texts: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|clip| match &clip.shape {
+                egui::Shape::Text(shape) => Some(shape.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "Bài thuyết trình · PPT"),
+            "expected PowerPoint subtitle, got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Xem trước"),
+            "expected Xem trước button, got {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("4 MB)")),
+            "must not leak truncated size as extension, got {texts:?}"
+        );
+    }
 }
