@@ -12,9 +12,15 @@ serde_json = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 
 # nokhwa 0.10.11 enumerates these backends incorrectly (inverted macOS filter,
-# two-format Windows cap), so read the complete native mode list directly.
+# two-format Windows cap, mode pre-applied from a broken Linux enumeration), so
+# read the complete native mode list directly.
 [target.'cfg(target_os = "macos")'.dependencies]
 nokhwa-bindings-macos = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 nokhwa-bindings-windows = "0.4"
+
+# nokhwa-bindings-linux 0.1.4 drops discrete intervals with a non-1 numerator
+# and inverts its stepwise interval check, so enumerate V4L2 modes ourselves.
+[target.'cfg(target_os = "linux")'.dependencies]
+v4l = "0.14"
