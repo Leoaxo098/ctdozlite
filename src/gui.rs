@@ -1151,6 +1151,8 @@ pub enum GuiEvent {
     DocPreviewReady {
         msg_id: String,
         text: String,
+        thumb: Option<egui::ColorImage>,
+        pages_png: Vec<Box<[u8]>>,
     },
     /// Worker báo lỗi xem trước tài liệu (quá lớn / định dạng cũ / lỗi mạng).
     DocPreviewFailed {
@@ -2332,7 +2334,11 @@ pub struct ZaloGuiApp {
     /// Group poll cards (session-only), keyed by poll id.
     polls: HashMap<String, PollCardState>,
     /// Xem trước tài liệu (session-only): msg_id → text đã trích.
-    doc_previews: HashMap<String, String>,
+    doc_previews: crate::mem_compact::CompressedTextCache,
+    memory_compact_ticks: u32,
+    doc_preview_blobs: crate::mem_compact::BoundedCache<String, Vec<Box<[u8]>>>,
+    doc_preview_thumbs: crate::mem_compact::BoundedCache<String, (TextureHandle, usize)>,
+    doc_viewer_textures: Option<(String, Vec<TextureHandle>)>,
     /// msg_id đang tải xem trước (tránh gửi trùng mỗi frame).
     doc_preview_loading: HashSet<String>,
     /// Media URLs being saved to Downloads, so repeated clicks do not save duplicates.
@@ -2710,7 +2716,7 @@ impl ZaloGuiApp {
             sticker_picker_open: false,
             sticker_tab: StickerTab::Popular,
             sticker_textures: HashMap::new(),
-            texture_lru: crate::media_resources::ResourceLru::new(64 * 1024 * 1024),
+            texture_lru: crate::media_resources::ResourceLru::new(24 * 1024 * 1024),
             last_frame_textures: HashSet::new(),
             loading_stickers: HashSet::new(),
             failed_stickers: HashMap::new(),
@@ -2790,7 +2796,11 @@ impl ZaloGuiApp {
             pending_delete_thread: None,
             pending_leave_group: None,
             polls: HashMap::new(),
-            doc_previews: HashMap::new(),
+            doc_previews: crate::mem_compact::CompressedTextCache::new(32, 1024 * 1024),
+            memory_compact_ticks: 0,
+            doc_preview_blobs: crate::mem_compact::BoundedCache::new(4, 4 * 1024 * 1024),
+            doc_preview_thumbs: crate::mem_compact::BoundedCache::new(6, 3 * 1024 * 1024),
+            doc_viewer_textures: None,
             doc_preview_loading: HashSet::new(),
             saving_media: HashSet::new(),
             doc_preview_errors: HashMap::new(),
@@ -3151,17 +3161,26 @@ pub(crate) fn release_cooled_failed_stickers_with_elapsed<F>(
     });
 }
 
-/// Enqueues a decoded texture upload, replacing any stale queued payload for the same `key`.
+const MAX_PENDING_TEXTURE_UPLOADS: usize = 32;
+
+/// Enqueues a decoded texture upload, replacing any stale queued payload for the same `key`,
+/// and evicting the oldest queued payload if the queue exceeds [`MAX_PENDING_TEXTURE_UPLOADS`].
 pub(crate) fn push_pending_texture_upload<T>(
     queue: &mut VecDeque<(String, T)>,
     key: String,
     payload: T,
-) {
+) -> Option<String> {
     if let Some((_, existing)) = queue.iter_mut().find(|(k, _)| k == &key) {
         *existing = payload;
-        return;
+        return None;
     }
+    let evicted = if queue.len() >= MAX_PENDING_TEXTURE_UPLOADS {
+        queue.pop_front().map(|(k, _)| k)
+    } else {
+        None
+    };
     queue.push_back((key, payload));
+    evicted
 }
 
 /// Drains at most `limit` queued uploads and returns whether additional items remain queued.
@@ -3769,6 +3788,64 @@ impl ZaloGuiApp {
         self.filter_starred_only = false;
         self.force_scroll_to_bottom = true;
         self.chat_render_window = (new_tid, CHAT_RENDER_STEP);
+        self.compact_session_memory();
+    }
+
+    /// Keep long-running GUI heap usage flat by trimming inactive thread windows and capping caches.
+    pub(crate) fn compact_session_memory(&mut self) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static DISK_PRUNED_ONCE: AtomicBool = AtomicBool::new(false);
+        if !DISK_PRUNED_ONCE.swap(true, Ordering::Relaxed) {
+            std::thread::spawn(|| {
+                let _ = crate::storage_manager::prune_cache_to_budget(
+                    crate::storage_manager::DEFAULT_CACHE_DISK_BUDGET,
+                );
+            });
+        }
+        let active_tid = self
+            .threads
+            .get(self.selected_thread_index)
+            .map(|thread| thread.id.clone());
+        for thread_id in crate::mem_compact::trim_inactive_threads(
+            &mut self.threads,
+            active_tid.as_deref(),
+            80,
+        ) {
+            self.history_reached_start.remove(&thread_id);
+        }
+        crate::mem_compact::cap_hash_map(&mut self.link_metadata_cache, 192, None);
+        crate::mem_compact::cap_hash_map(&mut self.composer_sticker_cache, 48, None);
+        crate::mem_compact::cap_hash_map(&mut self.sticker_pack_items, 16, None);
+        crate::mem_compact::cap_hash_map(&mut self.group_members_map, 48, active_tid.as_ref());
+        crate::mem_compact::cap_hash_map(&mut self.group_stats_cache, 24, active_tid.as_ref());
+        crate::mem_compact::cap_hash_map(&mut self.edit_history_cache, 48, None);
+        crate::mem_compact::cap_hash_map(&mut self.failed_stickers, 384, None);
+        crate::mem_compact::cap_hash_map(&mut self.map_textures, 16, None);
+        crate::mem_compact::cap_hash_map(&mut self.failed_maps, 96, None);
+        crate::mem_compact::cap_hash_map(&mut self.polls, 96, None);
+        crate::mem_compact::cap_hash_map(&mut self.user_online_map, 384, None);
+        crate::mem_compact::cap_hash_map(&mut self.doc_preview_errors, 96, None);
+        if self.doc_viewer.is_none() {
+            self.doc_viewer_textures = None;
+        }
+        crate::mem_compact::cap_hash_set(&mut self.notified_msg_ids, 2048);
+        crate::zproto_host::release_compiled_cache();
+        crate::mem_compact::trim_process_memory(false);
+    }
+
+    /// Evict unprotected cached textures down to `target_budget` bytes when idle or locked.
+    pub(crate) fn shrink_idle_textures(&mut self, target_budget: u64) {
+        let evicted = self
+            .texture_lru
+            .shrink_to_budget(target_budget, &self.last_frame_textures);
+        for key in evicted {
+            self.sticker_textures.remove(&key);
+        }
+        if self.sticker_textures.capacity() > 64
+            && self.sticker_textures.capacity() > self.sticker_textures.len() * 4
+        {
+            self.sticker_textures.shrink_to_fit();
+        }
     }
 
     pub(super) fn load_selected_local_history(&mut self) {
@@ -4023,6 +4100,7 @@ impl ZaloGuiApp {
         self.map_viewer = None;
         self.video_player = None;
         self.doc_viewer = None;
+        self.doc_viewer_textures = None;
         self.forward_msg = None;
         self.forward_selected_ids.clear();
         self.forward_note.clear();
@@ -4039,6 +4117,9 @@ impl ZaloGuiApp {
         self.hidden_pin_modal = None;
         self.hidden_pin_search_cache = (String::new(), false);
         self.app_lock_ui.clear_sensitive_on_lock();
+        self.compact_session_memory();
+        self.shrink_idle_textures(4 * 1024 * 1024);
+        crate::mem_compact::trim_process_memory(true);
         ctx.request_repaint();
     }
 
@@ -4333,6 +4414,10 @@ impl ZaloGuiApp {
         self.group_watch_inputs.clear();
         self.group_watch_cache.clear();
         self.group_stats_cache.clear();
+        self.doc_previews.clear();
+        self.doc_preview_blobs.clear();
+        self.doc_preview_thumbs.clear();
+        self.doc_viewer_textures = None;
         self.script_list_cache.clear();
         self.script_editing_id = None;
         self.script_output.clear();
@@ -4577,6 +4662,10 @@ impl ZaloGuiApp {
                         self.group_watch_inputs.clear();
                         self.group_watch_cache.clear();
                         self.group_stats_cache.clear();
+                        self.doc_previews.clear();
+                        self.doc_preview_blobs.clear();
+                        self.doc_preview_thumbs.clear();
+                        self.doc_viewer_textures = None;
                         self.script_list_cache.clear();
                         self.script_editing_id = None;
                         self.script_output.clear();
@@ -5206,6 +5295,10 @@ impl ZaloGuiApp {
                     self.group_watch_inputs.clear();
                     self.group_watch_cache.clear();
                     self.group_stats_cache.clear();
+                    self.doc_previews.clear();
+                    self.doc_preview_blobs.clear();
+                    self.doc_preview_thumbs.clear();
+                    self.doc_viewer_textures = None;
                     self.script_list_cache.clear();
                     self.script_editing_id = None;
                     self.script_output.clear();
@@ -5272,6 +5365,10 @@ impl ZaloGuiApp {
                     self.group_watch_inputs.clear();
                     self.group_watch_cache.clear();
                     self.group_stats_cache.clear();
+                    self.doc_previews.clear();
+                    self.doc_preview_blobs.clear();
+                    self.doc_preview_thumbs.clear();
+                    self.doc_viewer_textures = None;
                     self.script_list_cache.clear();
                     self.script_editing_id = None;
                     self.script_output.clear();
@@ -5966,11 +6063,13 @@ impl ZaloGuiApp {
                     if is_call_texture_key(&key) {
                         self.upload_decoded_texture(ctx, key, image);
                     } else {
-                        push_pending_texture_upload(
+                        if let Some(evicted) = push_pending_texture_upload(
                             &mut self.pending_texture_uploads,
                             key,
                             PendingTextureUpload { image, backup: None },
-                        );
+                        ) {
+                            self.loading_stickers.remove(&evicted);
+                        }
                     }
                 }
                 GuiEvent::MapImageReady { key, image } => {
@@ -6019,11 +6118,13 @@ impl ZaloGuiApp {
                     match result {
                         Ok((image, permit)) => {
                             self.failed_stickers.remove(&key);
-                            push_pending_texture_upload(
+                            if let Some(evicted) = push_pending_texture_upload(
                                 &mut self.pending_texture_uploads,
                                 key,
                                 PendingTextureUpload { image, backup: Some((scope, permit)) },
-                            );
+                            ) {
+                                self.loading_stickers.remove(&evicted);
+                            }
                         }
                         Err(BackupImageError::Stale) => {
                             self.loading_stickers.remove(&key);
@@ -7094,10 +7195,37 @@ impl ZaloGuiApp {
                         Err(e) => self.show_toast(format!("⚠️ Lỗi tải về: {e}")),
                     }
                 }
-                GuiEvent::DocPreviewReady { msg_id, text } => {
+                GuiEvent::DocPreviewReady {
+                    msg_id,
+                    text,
+                    thumb,
+                    pages_png,
+                } => {
                     self.doc_preview_loading.remove(&msg_id);
                     self.doc_preview_errors.remove(&msg_id);
-                    self.doc_previews.insert(msg_id, text);
+                    let page_count = pages_png.len();
+                    if !pages_png.is_empty() {
+                        let total_png_bytes: usize =
+                            pages_png.iter().map(|b| b.len()).sum();
+                        self.doc_preview_blobs
+                            .insert(msg_id.clone(), pages_png, total_png_bytes);
+                    }
+                    if let Some(img) = thumb {
+                        let thumb_bytes = img.size[0]
+                            .saturating_mul(img.size[1])
+                            .saturating_mul(4);
+                        let handle = ctx.load_texture(
+                            format!("docthumb_{msg_id}"),
+                            img,
+                            TextureOptions::LINEAR,
+                        );
+                        self.doc_preview_thumbs.insert(
+                            msg_id.clone(),
+                            (handle, page_count.max(1)),
+                            thumb_bytes,
+                        );
+                    }
+                    self.doc_previews.insert(msg_id, &text);
                 }
                 GuiEvent::DocPreviewFailed { msg_id, err } => {
                     self.doc_preview_loading.remove(&msg_id);
@@ -7325,6 +7453,16 @@ impl ZaloGuiApp {
         self.update_windows_close(ctx);
         if !self.is_parked_in_windows_tray() {
             self.ensure_windows_frameless_subclass(ctx);
+        }
+        self.memory_compact_ticks = self.memory_compact_ticks.wrapping_add(1);
+        if self.memory_compact_ticks == 16 || self.memory_compact_ticks % 128 == 0 {
+            self.compact_session_memory();
+            if self.is_parked_in_windows_tray() {
+                self.shrink_idle_textures(4 * 1024 * 1024);
+                crate::mem_compact::trim_process_memory(true);
+            } else if !ctx.input(|i| i.focused) {
+                self.shrink_idle_textures(8 * 1024 * 1024);
+            }
         }
 
         #[cfg(not(windows))]
@@ -8021,8 +8159,8 @@ impl ZaloGuiApp {
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                                .color(pal.text_muted)
-                                .size(11.0),
+                                .color(pal.text_secondary)
+                                .size(11.5),
                         );
                     }
 
@@ -8035,7 +8173,7 @@ impl ZaloGuiApp {
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new(format!("·  {}", truncate_chars(&self.user_name, 18)))
-                                .color(pal.text_muted)
+                                .color(pal.text_secondary)
                                 .size(12.0),
                         );
                     }
@@ -8164,6 +8302,16 @@ impl ZaloGuiApp {
                         if min_resp.on_hover_text("Thu nhỏ").clicked() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         }
+
+                        let (title_div, _) =
+                            ui.allocate_exact_size(Vec2::new(11.0, 32.0), Sense::hover());
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(title_div.center().x, title_div.top() + 9.0),
+                                Pos2::new(title_div.center().x, title_div.bottom() - 9.0),
+                            ],
+                            Stroke::new(1.0_f32, pal.border),
+                        );
 
                         let (th_rect, th_resp) =
                             ui.allocate_exact_size(Vec2::new(36.0, 32.0), Sense::click());
@@ -8375,7 +8523,7 @@ impl ZaloGuiApp {
                         RichText::new(if adding_account {
                             "Thêm tài khoản Zalo"
                         } else {
-                            "Đăng nhập Zalo"
+                            "Đăng nhập ctdozlite"
                         })
                         .font(FontId::new(24.0, crate::gui::theme::font_family_semibold()))
                         .color(pal.primary),

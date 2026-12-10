@@ -338,6 +338,59 @@ pub fn clear_all_caches() -> u64 {
     freed
 }
 
+/// Default automatic disk budget for temporary cache files (`cache/`): 64 MiB.
+pub const DEFAULT_CACHE_DISK_BUDGET: u64 = 64 * 1024 * 1024;
+
+/// Evict oldest files (by modification time) in `cache/` until total size is at or below
+/// `max_bytes`. Returns total bytes freed.
+pub fn prune_cache_to_budget(max_bytes: u64) -> u64 {
+    let root = cache_root();
+    if !root.is_dir() {
+        return 0;
+    }
+    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total = 0u64;
+    collect_cache_files(&root, &mut files, &mut total);
+    if total <= max_bytes {
+        return 0;
+    }
+    files.sort_by_key(|(_, _, mtime)| *mtime);
+    let mut freed = 0u64;
+    for (path, len, _) in files {
+        if total.saturating_sub(freed) <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            freed = freed.saturating_add(len);
+        }
+    }
+    freed
+}
+
+fn collect_cache_files(
+    dir: &Path,
+    out: &mut Vec<(PathBuf, u64, std::time::SystemTime)>,
+    total: &mut u64,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = path.symlink_metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            collect_cache_files(&path, out, total);
+        } else if meta.is_file() {
+            let len = meta.len();
+            *total = total.saturating_add(len);
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            out.push((path, len, mtime));
+        }
+    }
+}
+
 fn clear_dir_contents(dir: &Path) -> u64 {
     let mut freed = 0u64;
     let Ok(entries) = std::fs::read_dir(dir) else {

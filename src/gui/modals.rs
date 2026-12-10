@@ -1350,8 +1350,14 @@ impl ZaloGuiApp {
         } else {
             None
         };
-        // A toast with a button stays longer so there is time to reach it.
-        let lifetime = if reveal_path.is_some() { 6000 } else { 2500 };
+        // Longer messages and action toasts stay slightly longer; users can also dismiss via ✕.
+        let lifetime = if reveal_path.is_some() {
+            6000
+        } else if text.chars().count() > 70 {
+            4500
+        } else {
+            3000
+        };
         if ts.elapsed() > Duration::from_millis(lifetime) {
             self.toast_notice = None;
             self.toast_reveal_path = None;
@@ -1368,42 +1374,85 @@ impl ZaloGuiApp {
             ctx.request_repaint_after(Duration::from_millis(200));
             1.0
         };
-        let toast_w = (screen.width() - 28.0).clamp(180.0, 340.0);
-        let slide_y = (1.0 - slide) * 14.0;
-        // The button row makes the toast taller; lift it so it stays on screen.
-        let bottom_gap = if reveal_path.is_some() { 92.0 } else { 54.0 };
+        let toast_w = (screen.width() - 32.0).clamp(200.0, 360.0);
+        let slide_y = (1.0 - slide) * 10.0;
+        // Anchor top-right below the 56px chat header so toasts never cover the composer / Send button
+        // and multi-line notices grow downward cleanly inside the viewport.
+        let top_gap = if self.is_logged_in { 66.0 } else { 18.0 };
+        let lower = text.to_lowercase();
+        let accent_col = if text.contains('⚠')
+            || lower.contains("thất bại")
+            || lower.contains("không thể")
+            || lower.contains("lỗi")
+        {
+            pal.danger_text
+        } else if lower.contains("chưa đầy đủ") || lower.contains("chưa được") {
+            pal.warning
+        } else if text.contains('⏳') || text.contains("📲") || lower.starts_with("đang ") {
+            pal.primary
+        } else {
+            pal.accent_online
+        };
         let mut reveal_clicked = false;
+        let mut dismiss_clicked = false;
         let area = egui::Area::new(Id::new("floating_toast_notice"))
             .order(egui::Order::Tooltip)
-            .fixed_pos(Pos2::new(
-                (screen.right() - toast_w - 14.0).max(screen.left() + 14.0),
-                (screen.bottom() - bottom_gap + slide_y).max(screen.top() + 14.0),
-            ))
-            .interactable(reveal_path.is_some())
+            .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-16.0, top_gap - slide_y))
+            .interactable(true)
             .show(ctx, |ui| {
                 egui::Frame::none()
                     .fill(pal.bg_elevated)
                     .stroke(Stroke::new(1.0_f32, pal.border))
                     .rounding(Rounding::same(10.0))
-                    .inner_margin(Margin::symmetric(14.0, 9.0))
+                    .shadow(egui::epaint::Shadow {
+                        offset: Vec2::new(0.0, 4.0),
+                        blur: 14.0,
+                        spread: 0.0,
+                        color: Color32::from_black_alpha(if pal.is_dark { 96 } else { 32 }),
+                    })
+                    .inner_margin(Margin::symmetric(12.0, 9.0))
                     .show(ui, |ui| {
-                        ui.set_max_width((toast_w - 28.0).max(120.0));
+                        ui.set_max_width((toast_w - 24.0).max(160.0));
                         let show_dot = !toast_has_leading_icon(&text);
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
                             if show_dot {
-                                let (dr, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                                ui.painter()
-                                    .circle_filled(dr.center(), 4.0, pal.accent_online);
+                                let (dr, _) =
+                                    ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                                ui.painter().circle_filled(dr.center(), 4.0, accent_col);
                             }
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&text)
-                                        .size(12.0)
-                                        .color(pal.text_primary)
-                                        .strong(),
-                                )
-                                .wrap(),
+                            let text_max_w =
+                                (toast_w - 64.0 - if show_dot { 16.0 } else { 0.0 }).max(110.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(text_max_w, 0.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&text)
+                                                .size(12.0)
+                                                .color(pal.text_primary)
+                                                .strong(),
+                                        )
+                                        .wrap(),
+                                    );
+                                },
                             );
+                            let x_btn = ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(lucide::X)
+                                            .size(11.0)
+                                            .color(pal.text_muted),
+                                    )
+                                    .frame(false)
+                                    .min_size(Vec2::new(18.0, 18.0)),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text("Đóng thông báo");
+                            if x_btn.clicked() {
+                                dismiss_clicked = true;
+                            }
                         });
                         if reveal_path.is_some() {
                             ui.add_space(6.0);
@@ -1424,23 +1473,29 @@ impl ZaloGuiApp {
                         }
                     });
             });
+        if dismiss_clicked {
+            self.toast_notice = None;
+            self.toast_reveal_path = None;
+            return;
+        }
         if let Some(path) = reveal_path {
             if reveal_clicked {
                 super::reveal_in_file_manager(&path);
                 self.toast_notice = None;
                 self.toast_reveal_path = None;
-            } else if ctx
-                .input(|i| i.pointer.hover_pos())
-                .is_some_and(|p| area.response.rect.contains(p))
-            {
-                // Hold the toast while the pointer is on it; restart the countdown with the
-                // slide-in already finished.
-                if let Some((_, ts)) = self.toast_notice.as_mut() {
-                    *ts = std::time::Instant::now() - Duration::from_millis(1000);
-                }
+                return;
             }
-            ctx.request_repaint_after(Duration::from_millis(200));
         }
+        if ctx
+            .input(|i| i.pointer.hover_pos())
+            .is_some_and(|p| area.response.rect.contains(p))
+        {
+            // Pause auto-dismiss while the user hovers to read the toast.
+            if let Some((_, ts)) = self.toast_notice.as_mut() {
+                *ts = std::time::Instant::now() - Duration::from_millis(800);
+            }
+        }
+        ctx.request_repaint_after(Duration::from_millis(200));
     }
 
     pub(super) fn render_phone_lookup_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
@@ -9002,18 +9057,69 @@ impl ZaloGuiApp {
         };
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.doc_viewer = None;
+            self.doc_viewer_textures = None;
+            crate::mem_compact::trim_process_memory(false);
             return;
         }
         let ext = crate::chat::attachment_file_extension(&file_name);
         let is_sheet = crate::doc_preview::is_spreadsheet_ext(&ext);
+        let is_code = crate::doc_preview::is_code_ext(&ext);
+        let is_archive = crate::doc_preview::is_archive_ext(&ext)
+            && text.starts_with("=== [Archive:");
+        let needs_decode = self.doc_preview_blobs.contains_key(&msg_id)
+            && self
+                .doc_viewer_textures
+                .as_ref()
+                .is_none_or(|(id, _)| id != &msg_id);
+        if needs_decode {
+            if let Some(blobs) = self.doc_preview_blobs.get(&msg_id) {
+                let handles: Vec<TextureHandle> = blobs
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, png)| {
+                        let rgba = image::load_from_memory(png).ok()?.to_rgba8();
+                        let size = [rgba.width() as usize, rgba.height() as usize];
+                        let img = egui::ColorImage::from_rgba_unmultiplied(
+                            size,
+                            rgba.as_flat_samples().as_slice(),
+                        );
+                        Some(ctx.load_texture(
+                            format!("docview_{msg_id}_{i}"),
+                            img,
+                            TextureOptions::LINEAR,
+                        ))
+                    })
+                    .collect();
+                self.doc_viewer_textures = Some((msg_id.clone(), handles));
+            }
+        }
+        let visual_pages: Vec<TextureHandle> = self
+            .doc_viewer_textures
+            .as_ref()
+            .filter(|(id, _)| id == &msg_id)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        let has_visual = !visual_pages.is_empty();
         let search_id = egui::Id::new("doc_viewer_search").with(&msg_id);
         let sheet_id = egui::Id::new("doc_viewer_sheet").with(&msg_id);
+        let mode_id = egui::Id::new("doc_viewer_text_mode").with(&msg_id);
+        let zoom_id = egui::Id::new("doc_viewer_zoom").with(&msg_id);
         let mut query = ctx
             .data(|d| d.get_temp::<String>(search_id))
             .unwrap_or_default();
         let mut active_sheet = ctx
             .data(|d| d.get_temp::<usize>(sheet_id))
             .unwrap_or(0);
+        let mut text_mode = ctx
+            .data(|d| d.get_temp::<bool>(mode_id))
+            .unwrap_or(!has_visual);
+        if !has_visual {
+            text_mode = true;
+        }
+        let mut zoom = ctx
+            .data(|d| d.get_temp::<f32>(zoom_id))
+            .unwrap_or(1.0_f32)
+            .clamp(0.5, 2.0);
 
         let sheets = is_sheet.then(|| crate::doc_preview::parse_sheets_from_text(&text, &ext));
         if let Some(ref s) = sheets {
@@ -9028,24 +9134,59 @@ impl ZaloGuiApp {
             .collapsible(false)
             .resizable(true)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .default_width((ctx.screen_rect().width() * 0.72).clamp(420.0, 780.0))
-            .default_height((ctx.screen_rect().height() * 0.76).clamp(340.0, 680.0))
+            .default_width((ctx.screen_rect().width() * 0.78).clamp(480.0, 920.0))
+            .default_height((ctx.screen_rect().height() * 0.82).clamp(380.0, 780.0))
             .frame(
                 egui::Frame::window(&ctx.style())
                     .fill(pal.bg_elevated)
-                    .rounding(Rounding::same(14.0))
-                    .stroke(Stroke::new(1.2_f32, pal.primary))
+                    .rounding(Rounding::same(12.0))
+                    .stroke(Stroke::new(1.0_f32, pal.border))
                     .inner_margin(Margin::symmetric(16.0, 12.0)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let meta = if let Some(ref s) = sheets {
-                        let rows = s.get(active_sheet).map(|sh| sh.rows.len()).unwrap_or(0);
-                        format!("{} sheet · {} dòng · {} ký tự", s.len(), rows, text.chars().count())
+                    if has_visual {
+                        if settings_pill_btn(
+                            ui,
+                            &format!("Xem trực quan ({} trang)", visual_pages.len()),
+                            !text_mode,
+                            pal,
+                        )
+                        .clicked()
+                        {
+                            text_mode = false;
+                        }
+                        if !text.trim().is_empty()
+                            && settings_pill_btn(ui, "Văn bản", text_mode, pal).clicked()
+                        {
+                            text_mode = true;
+                        }
+                        if !text_mode {
+                            ui.add_space(6.0);
+                            if settings_btn_secondary(ui, "−", pal).clicked() {
+                                zoom = (zoom - 0.15).clamp(0.5, 2.0);
+                            }
+                            ui.label(
+                                RichText::new(format!("{}%", (zoom * 100.0).round() as i32))
+                                    .size(12.0)
+                                    .color(pal.text_secondary),
+                            );
+                            if settings_btn_secondary(ui, "+", pal).clicked() {
+                                zoom = (zoom + 0.15).clamp(0.5, 2.0);
+                            }
+                            if settings_btn_secondary(ui, "Vừa", pal).clicked() {
+                                zoom = 1.0;
+                            }
+                        }
                     } else {
-                        format!("{} dòng · {} ký tự", text.lines().count(), text.chars().count())
-                    };
-                    ui.label(RichText::new(meta).size(11.5).color(pal.text_muted));
+                        let meta = if let Some(s) = &sheets {
+                            let rows = s.get(active_sheet).map(|sh| sh.rows.len()).unwrap_or(0);
+                            format!("{} sheet · {} dòng · {} ký tự", s.len(), rows, text.chars().count())
+                        } else {
+                            format!("{} dòng · {} ký tự", text.lines().count(), text.chars().count())
+                        };
+                        ui.label(RichText::new(meta).size(11.5).color(pal.text_muted));
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .add(
@@ -9106,7 +9247,44 @@ impl ZaloGuiApp {
                 let body_max_h = (ui.available_height() - 42.0).max(160.0);
                 let q_lower = query.trim().to_ascii_lowercase();
 
-                if let Some(ref s) = sheets {
+                if has_visual && !text_mode {
+                    egui::ScrollArea::both()
+                        .max_height(body_max_h)
+                        .auto_shrink([false; 2])
+                        .show(ui, |ui| {
+                            let base_w = (ui.available_width() - 24.0).max(240.0);
+                            ui.vertical_centered(|ui| {
+                                for (p_idx, tex) in visual_pages.iter().enumerate() {
+                                    let [tw, th] = tex.size();
+                                    let aspect = (th.max(1) as f32) / (tw.max(1) as f32);
+                                    let draw_w = (base_w * zoom).max(200.0);
+                                    let draw_h = (draw_w * aspect).max(120.0);
+                                    egui::Frame::none()
+                                        .fill(Color32::WHITE)
+                                        .rounding(Rounding::same(8.0))
+                                        .stroke(Stroke::new(1.0_f32, pal.border))
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::Image::new(tex)
+                                                    .fit_to_exact_size(Vec2::new(draw_w, draw_h))
+                                                    .rounding(Rounding::same(8.0)),
+                                            );
+                                        });
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Trang {} / {}",
+                                            p_idx + 1,
+                                            visual_pages.len()
+                                        ))
+                                        .size(11.5)
+                                        .color(pal.text_muted),
+                                    );
+                                    ui.add_space(12.0);
+                                }
+                            });
+                        });
+                } else if let Some(s) = &sheets {
                     if let Some(sheet) = s.get(active_sheet) {
                         let col_count = sheet
                             .rows
@@ -9190,6 +9368,138 @@ impl ZaloGuiApp {
                                 .color(pal.text_muted),
                         );
                     }
+                } else if is_archive {
+                    egui::ScrollArea::both()
+                        .max_height(body_max_h)
+                        .auto_shrink([false; 2])
+                        .show(ui, |ui| {
+                            let mut lines = text.lines();
+                            if let Some(hdr) = lines.next() {
+                                ui.label(
+                                    RichText::new(hdr.trim_matches(['=', ' ', '[', ']']))
+                                        .size(12.5)
+                                        .color(pal.primary)
+                                        .strong(),
+                                );
+                                ui.add_space(6.0);
+                            }
+                            egui::Grid::new(egui::Id::new("doc_archive_grid").with(&msg_id))
+                                .striped(true)
+                                .spacing(Vec2::new(14.0, 4.0))
+                                .show(ui, |ui| {
+                                    for col in ["Loại", "Gốc", "Nén", "Đường dẫn"] {
+                                        ui.label(
+                                            RichText::new(col)
+                                                .size(11.5)
+                                                .color(pal.text_muted)
+                                                .strong(),
+                                        );
+                                    }
+                                    ui.end_row();
+                                    for line in lines {
+                                        if !q_lower.is_empty()
+                                            && !line.to_ascii_lowercase().contains(&q_lower)
+                                        {
+                                            continue;
+                                        }
+                                        let mut parts = line.splitn(4, '\t');
+                                        if let (Some(kind), Some(sz), Some(pk), Some(path)) = (
+                                            parts.next(),
+                                            parts.next(),
+                                            parts.next(),
+                                            parts.next(),
+                                        ) {
+                                            let is_dir = kind == "DIR";
+                                            ui.label(
+                                                RichText::new(if is_dir { "📁" } else { "📄" })
+                                                    .size(12.0)
+                                                    .color(if is_dir {
+                                                        pal.warning
+                                                    } else {
+                                                        pal.text_muted
+                                                    }),
+                                            );
+                                            ui.label(
+                                                RichText::new(sz)
+                                                    .size(11.5)
+                                                    .monospace()
+                                                    .color(pal.text_secondary),
+                                            );
+                                            ui.label(
+                                                RichText::new(pk)
+                                                    .size(11.5)
+                                                    .monospace()
+                                                    .color(pal.text_muted),
+                                            );
+                                            ui.label(
+                                                RichText::new(path)
+                                                    .size(12.0)
+                                                    .monospace()
+                                                    .color(pal.text_primary),
+                                            );
+                                            ui.end_row();
+                                        } else {
+                                            ui.label(
+                                                RichText::new(line)
+                                                    .size(11.5)
+                                                    .color(pal.text_muted),
+                                            );
+                                            ui.end_row();
+                                        }
+                                    }
+                                });
+                        });
+                } else if is_code {
+                    egui::ScrollArea::both()
+                        .max_height(body_max_h)
+                        .auto_shrink([false; 2])
+                        .show(ui, |ui| {
+                            for (idx, line) in text.lines().enumerate() {
+                                if !q_lower.is_empty()
+                                    && !line.to_ascii_lowercase().contains(&q_lower)
+                                {
+                                    continue;
+                                }
+                                let trimmed = line.trim_start();
+                                let line_col = if trimmed.starts_with("//")
+                                    || trimmed.starts_with('#')
+                                    || trimmed.starts_with("--")
+                                    || trimmed.starts_with("/*")
+                                {
+                                    pal.text_muted
+                                } else if (ext == "diff" || ext == "patch")
+                                    && line.starts_with('+')
+                                {
+                                    pal.accent_online
+                                } else if (ext == "diff" || ext == "patch")
+                                    && line.starts_with('-')
+                                {
+                                    pal.danger_text
+                                } else if trimmed.starts_with('"') && trimmed.contains("\":") {
+                                    pal.primary_hover
+                                } else {
+                                    pal.text_primary
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                    ui.label(
+                                        RichText::new(format!("{:>4}", idx + 1))
+                                            .size(11.5)
+                                            .monospace()
+                                            .color(pal.text_muted),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(line)
+                                                .size(12.5)
+                                                .monospace()
+                                                .color(line_col),
+                                        )
+                                        .selectable(true),
+                                    );
+                                });
+                            }
+                        });
                 } else {
                     egui::ScrollArea::vertical()
                         .max_height(body_max_h)
@@ -9262,9 +9572,13 @@ impl ZaloGuiApp {
         ctx.data_mut(|d| {
             d.insert_temp(search_id, query);
             d.insert_temp(sheet_id, active_sheet);
+            d.insert_temp(mode_id, text_mode);
+            d.insert_temp(zoom_id, zoom);
         });
         if !open || close {
             self.doc_viewer = None;
+            self.doc_viewer_textures = None;
+            crate::mem_compact::trim_process_memory(false);
         }
     }
 

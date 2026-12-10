@@ -30,6 +30,8 @@ pub mod poll;
 pub mod qr;
 pub mod reactions;
 pub mod session;
+/// Machine- and OS-user-bound encrypted envelope storage for session credentials.
+pub mod session_vault;
 /// One GUI process per data folder: instance lock and "show window" requests.
 pub mod single_instance;
 pub mod socket;
@@ -48,6 +50,8 @@ pub mod zproto_host;
 pub mod data_dir;
 /// Bounded media downloads, cache isolation, and resource admission.
 pub mod media_resources;
+/// High-ratio Zstd memory compression and bounded cache eviction helpers.
+pub mod mem_compact;
 /// Bounded release downloads and transactional installation.
 pub mod updater;
 /// Scheduled message queue backed by SQLite (#38, #24).

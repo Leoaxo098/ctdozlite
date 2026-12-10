@@ -1,6 +1,6 @@
 [package]
 name = "ctdozlite"
-version = "0.1.6"
+version = "0.1.7-beta"
 edition = "2021"
 authors = ["TIPC1110 <tienichpc1110@gmail.com>", "Đỗ Thành (thanhdo1110) <https://github.com/thanhdo1110>"]
 description = "Lightweight, high-performance native Zalo PC client written in Rust (zero Node.js, zero Electron)"
@@ -53,6 +53,8 @@ rhai = "1"
 tar = "0.4"
 zeroize = "1"
 jxl-oxide = { version = "0.12.6", default-features = false }
+hayro = "0.10.0"
+resvg = { version = "0.51.0", default-features = false, features = ["svgz", "raster-images"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # StatusNotifierItem tray icon (GNOME AppIndicator extension, KDE, XFCE); pure-Rust D-Bus via zbus.

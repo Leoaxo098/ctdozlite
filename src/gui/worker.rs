@@ -2183,11 +2183,24 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                     tokio::spawn(async move {
                         let mut tick = tokio::time::interval(Duration::from_secs(2));
                         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        let mut db_compact_ticks: u32 = 0;
                         loop {
                             tick.tick().await;
                             let cur_uin = crate::account_manager::active_uin();
                             if cur_uin.is_empty() {
                                 continue;
+                            }
+                            db_compact_ticks = db_compact_ticks.wrapping_add(1);
+                            if db_compact_ticks % 900 == 0 {
+                                let compact_db = crate::store::db_path_for_account(&cur_uin);
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    if let Ok(store) =
+                                        crate::store::MessageStore::open(&compact_db)
+                                    {
+                                        let _ = store.maintenance_compact();
+                                    }
+                                })
+                                .await;
                             }
                             let watch: Vec<String> = VANISH_THREADS
                                 .lock()
@@ -7541,17 +7554,55 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 match res {
                                     Ok(bytes) => {
                                         let ext = crate::chat::attachment_file_extension(&file_name);
-                                        // Extract trên blocking thread (zip/pdf CPU-bound).
                                         let extracted = tokio::task::spawn_blocking(move || {
-                                            crate::doc_preview::extract_text(&bytes, &ext)
+                                            let text_res =
+                                                crate::doc_preview::extract_text(&bytes, &ext);
+                                            let page_pngs = crate::doc_preview::render_visual_pages(
+                                                &bytes,
+                                                &ext,
+                                                crate::doc_preview::MAX_PREVIEW_PAGES,
+                                            );
+                                            let thumb = page_pngs.first().and_then(|png| {
+                                                let dyn_img = image::load_from_memory(png).ok()?;
+                                                let small = if dyn_img.width() > 360 || dyn_img.height() > 480 {
+                                                    dyn_img.thumbnail(360, 480)
+                                                } else {
+                                                    dyn_img
+                                                };
+                                                let rgba = small.to_rgba8();
+                                                let size = [
+                                                    rgba.width() as usize,
+                                                    rgba.height() as usize,
+                                                ];
+                                                Some(egui::ColorImage::from_rgba_unmultiplied(
+                                                    size,
+                                                    rgba.as_flat_samples().as_slice(),
+                                                ))
+                                            });
+                                            let pages_png: Vec<Box<[u8]>> = page_pngs
+                                                .into_iter()
+                                                .map(Vec::into_boxed_slice)
+                                                .collect();
+                                            match text_res {
+                                                Ok(text) => Ok((text, thumb, pages_png)),
+                                                Err(_) if !pages_png.is_empty() => {
+                                                    Ok((String::new(), thumb, pages_png))
+                                                }
+                                                Err(e) => Err(e),
+                                            }
                                         })
                                         .await
-                                        .map_err(|e| format!("Lỗi tác vụ trích text: {e}"))
+                                        .map_err(|e| format!("Lỗi tác vụ: {e}"))
                                         .and_then(|r| r);
                                         match extracted {
-                                            Ok(text) => {
+                                            Ok((text, thumb, pages_png)) => {
                                                 let _ = gui_tx_clone.send(
-                                                    GuiEvent::DocPreviewReady { msg_id, text },
+                                                    GuiEvent::DocPreviewReady {
+                                                        msg_id,
+                                                        text,
+                                                        thumb,
+                                                        pages_png,
+                                                    },
                                                 );
                                             }
                                             Err(err) => {
