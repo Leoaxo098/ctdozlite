@@ -1354,11 +1354,12 @@ impl ZaloGuiApp {
         let lifetime = if reveal_path.is_some() {
             6000
         } else if text.chars().count() > 70 {
-            4500
+            4800
         } else {
-            3000
+            3200
         };
-        if ts.elapsed() > Duration::from_millis(lifetime) {
+        let elapsed_ms = ts.elapsed().as_millis() as u64;
+        if elapsed_ms > lifetime {
             self.toast_notice = None;
             self.toast_reveal_path = None;
             return;
@@ -1371,28 +1372,63 @@ impl ZaloGuiApp {
             }
             self.anim_value(ctx, Id::new("floating_toast_slide"), raw, 0.08)
         } else {
-            ctx.request_repaint_after(Duration::from_millis(200));
+            ctx.request_repaint_after(Duration::from_millis(60));
             1.0
         };
-        let toast_w = (screen.width() - 32.0).clamp(200.0, 360.0);
+        let toast_w = (screen.width() - 32.0).clamp(240.0, 388.0);
         let slide_y = (1.0 - slide) * 10.0;
-        // Anchor top-right below the 56px chat header so toasts never cover the composer / Send button
-        // and multi-line notices grow downward cleanly inside the viewport.
-        let top_gap = if self.is_logged_in { 66.0 } else { 18.0 };
+        // Clear the full top chrome: Windows custom titlebar (32px) + chat header (~68px) + 12px gap.
+        let top_gap = if self.is_logged_in {
+            if cfg!(target_os = "windows") {
+                112.0
+            } else {
+                80.0
+            }
+        } else if cfg!(target_os = "windows") {
+            46.0
+        } else {
+            18.0
+        };
         let lower = text.to_lowercase();
-        let accent_col = if text.contains('⚠')
+        let (accent_col, badge_icon) = if text.contains('⚠')
             || lower.contains("thất bại")
             || lower.contains("không thể")
             || lower.contains("lỗi")
         {
-            pal.danger_text
+            (pal.danger_text, lucide::BAN)
         } else if lower.contains("chưa đầy đủ") || lower.contains("chưa được") {
-            pal.warning
+            (pal.warning, lucide::INFO)
         } else if text.contains('⏳') || text.contains("📲") || lower.starts_with("đang ") {
-            pal.primary
+            (pal.primary_hover, lucide::REFRESH)
         } else {
-            pal.accent_online
+            (pal.accent_online, lucide::CHECK)
         };
+        // Strip redundant leading raw Unicode emoji since the tonal Lucide badge carries status.
+        let clean_text = text
+            .trim()
+            .trim_start_matches(['✅', '⚠', '⏳', '📲', '🔔', '⏰', '🙈', '\u{fe0f}'])
+            .trim_start();
+        let display_text = if clean_text.is_empty() {
+            text.as_str()
+        } else {
+            clean_text
+        };
+        // Split long multi-sentence notices into a crisp headline + muted detail line.
+        let (headline, detail) = if display_text.chars().count() > 54 {
+            if let Some((head, tail)) = display_text.split_once(". ") {
+                let t = tail.trim();
+                if !head.trim().is_empty() && !t.is_empty() {
+                    (head.trim(), Some(t))
+                } else {
+                    (display_text, None)
+                }
+            } else {
+                (display_text, None)
+            }
+        } else {
+            (display_text, None)
+        };
+        let remaining_frac = (1.0 - (elapsed_ms as f32 / lifetime.max(1) as f32)).clamp(0.0, 1.0);
         let mut reveal_clicked = false;
         let mut dismiss_clicked = false;
         let area = egui::Area::new(Id::new("floating_toast_notice"))
@@ -1400,78 +1436,153 @@ impl ZaloGuiApp {
             .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-16.0, top_gap - slide_y))
             .interactable(true)
             .show(ctx, |ui| {
-                egui::Frame::none()
+                let frame_resp = egui::Frame::none()
                     .fill(pal.bg_elevated)
                     .stroke(Stroke::new(1.0_f32, pal.border))
-                    .rounding(Rounding::same(10.0))
+                    .rounding(Rounding::same(12.0))
                     .shadow(egui::epaint::Shadow {
-                        offset: Vec2::new(0.0, 4.0),
-                        blur: 14.0,
+                        offset: Vec2::new(0.0, 3.0),
+                        blur: 10.0,
                         spread: 0.0,
-                        color: Color32::from_black_alpha(if pal.is_dark { 96 } else { 32 }),
+                        color: Color32::from_black_alpha(if pal.is_dark { 90 } else { 28 }),
                     })
-                    .inner_margin(Margin::symmetric(12.0, 9.0))
+                    .inner_margin(Margin {
+                        left: 12.0,
+                        right: 10.0,
+                        top: 10.0,
+                        bottom: 12.0,
+                    })
                     .show(ui, |ui| {
-                        ui.set_max_width((toast_w - 24.0).max(160.0));
-                        let show_dot = !toast_has_leading_icon(&text);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            if show_dot {
-                                let (dr, _) =
-                                    ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                                ui.painter().circle_filled(dr.center(), 4.0, accent_col);
-                            }
-                            let text_max_w =
-                                (toast_w - 64.0 - if show_dot { 16.0 } else { 0.0 }).max(110.0);
+                        ui.set_max_width((toast_w - 22.0).max(180.0));
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            let (badge_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                            ui.painter().rect_filled(
+                                badge_rect,
+                                Rounding::same(8.0),
+                                accent_col.gamma_multiply(if pal.is_dark { 0.16 } else { 0.10 }),
+                            );
+                            ui.painter().rect_stroke(
+                                badge_rect,
+                                Rounding::same(8.0),
+                                Stroke::new(
+                                    1.0_f32,
+                                    accent_col.gamma_multiply(if pal.is_dark { 0.34 } else { 0.28 }),
+                                ),
+                            );
+                            draw_lucide_icon(
+                                ui.painter(),
+                                badge_rect.center(),
+                                badge_icon,
+                                13.5,
+                                accent_col,
+                            );
+
+                            let text_max_w = (toast_w - 94.0).max(120.0);
                             ui.allocate_ui_with_layout(
                                 Vec2::new(text_max_w, 0.0),
                                 Layout::top_down(Align::Min),
                                 |ui| {
+                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                    if detail.is_none() {
+                                        ui.add_space(3.0);
+                                    }
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(&text)
-                                                .size(12.0)
+                                            RichText::new(headline)
+                                                .size(12.5)
                                                 .color(pal.text_primary)
                                                 .strong(),
                                         )
-                                        .wrap(),
+                                        .wrap()
+                                        .selectable(false),
                                     );
+                                    if let Some(sub) = detail {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(sub)
+                                                    .size(11.5)
+                                                    .color(pal.text_secondary),
+                                            )
+                                            .wrap()
+                                            .selectable(false),
+                                        );
+                                    }
+                                    if reveal_path.is_some() {
+                                        ui.add_space(5.0);
+                                        let btn = egui::Button::new(
+                                            RichText::new(format!(
+                                                "{} Mở thư mục",
+                                                lucide::FOLDER_OPEN
+                                            ))
+                                            .size(11.5)
+                                            .color(pal.text_primary),
+                                        )
+                                        .fill(pal.bg_app)
+                                        .stroke(Stroke::new(1.0_f32, pal.border))
+                                        .rounding(Rounding::same(6.0))
+                                        .min_size(Vec2::new(98.0, 26.0));
+                                        reveal_clicked = ui
+                                            .add(btn)
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .on_hover_text("Mở thư mục chứa tập tin vừa lưu")
+                                            .clicked();
+                                    }
                                 },
                             );
-                            let x_btn = ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(lucide::X)
-                                            .size(11.0)
-                                            .color(pal.text_muted),
-                                    )
-                                    .frame(false)
-                                    .min_size(Vec2::new(18.0, 18.0)),
-                                )
+
+                            let (x_rect, x_resp) =
+                                ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                            let x_hovered = x_resp.hovered();
+                            if x_hovered {
+                                ui.painter().rect_filled(
+                                    x_rect,
+                                    Rounding::same(6.0),
+                                    pal.bg_hover,
+                                );
+                            }
+                            draw_lucide_icon(
+                                ui.painter(),
+                                x_rect.center(),
+                                lucide::X,
+                                12.0,
+                                if x_hovered {
+                                    pal.text_primary
+                                } else {
+                                    pal.text_muted
+                                },
+                            );
+                            if x_resp
                                 .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text("Đóng thông báo");
-                            if x_btn.clicked() {
+                                .on_hover_text("Đóng thông báo")
+                                .clicked()
+                            {
                                 dismiss_clicked = true;
                             }
                         });
-                        if reveal_path.is_some() {
-                            ui.add_space(6.0);
-                            let btn = egui::Button::new(
-                                RichText::new(format!("{} Mở thư mục", lucide::FOLDER_OPEN))
-                                    .size(11.8)
-                                    .color(pal.text_primary),
-                            )
-                            .fill(pal.bg_app)
-                            .stroke(Stroke::new(1.0_f32, pal.border))
-                            .rounding(Rounding::same(6.0))
-                            .min_size(Vec2::new(96.0, 26.0));
-                            reveal_clicked = ui
-                                .add(btn)
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text("Mở thư mục chứa tập tin vừa lưu")
-                                .clicked();
-                        }
                     });
+
+                // Quiet 2px auto-dismiss hairline tucked neatly along the bottom edge.
+                let r = frame_resp.response.rect;
+                let bar_w = (r.width() - 24.0).max(20.0);
+                let bar_track = Rect::from_min_size(
+                    Pos2::new(r.left() + 12.0, r.bottom() - 4.0),
+                    Vec2::new(bar_w, 2.0),
+                );
+                ui.painter().rect_filled(
+                    bar_track,
+                    Rounding::same(1.0),
+                    pal.border.linear_multiply(0.5),
+                );
+                let fill_w = (bar_w * remaining_frac).max(0.0);
+                if fill_w > 0.5 {
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(bar_track.min, Vec2::new(fill_w, 2.0)),
+                        Rounding::same(1.0),
+                        accent_col.linear_multiply(0.85),
+                    );
+                }
             });
         if dismiss_clicked {
             self.toast_notice = None;
@@ -1495,7 +1606,7 @@ impl ZaloGuiApp {
                 *ts = std::time::Instant::now() - Duration::from_millis(800);
             }
         }
-        ctx.request_repaint_after(Duration::from_millis(200));
+        ctx.request_repaint_after(Duration::from_millis(60));
     }
 
     pub(super) fn render_phone_lookup_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
@@ -5302,6 +5413,53 @@ impl ZaloGuiApp {
                                                         });
                                                     }
                                                 });
+                                            ui.add_space(12.0);
+                                            settings_card_frame(pal).show(ui, |ui| {
+                                                ui.set_min_width(card_w);
+                                                ui.set_max_width(card_w);
+                                                ui.horizontal(|ui| {
+                                                    ui.vertical(|ui| {
+                                                        ui.set_max_width((card_w - 60.0).max(160.0));
+                                                        ui.label(
+                                                            RichText::new("Nhận bản cập nhật thử nghiệm (Beta)")
+                                                                .size(13.2)
+                                                                .color(pal.text_primary)
+                                                                .strong(),
+                                                        );
+                                                        ui.label(
+                                                            RichText::new("Bao gồm các bản dựng thử nghiệm (pre-release) khi kiểm tra cập nhật")
+                                                                .size(11.8)
+                                                                .color(pal.text_secondary),
+                                                        );
+                                                    });
+                                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                        if render_toggle_switch(
+                                                            ui,
+                                                            &mut self.settings.receive_beta_updates,
+                                                            pal,
+                                                        )
+                                                        .changed()
+                                                        {
+                                                            worker::set_receive_beta_updates(
+                                                                self.settings.receive_beta_updates,
+                                                            );
+                                                            self.settings.save();
+                                                            self.update_info = None;
+                                                            self.update_status.clear();
+                                                            self.update_checking = WORKER_TX
+                                                                .get()
+                                                                .is_some_and(|tx| {
+                                                                    tx.send(
+                                                                        WorkerCmd::CheckForUpdates {
+                                                                            silent: true,
+                                                                        },
+                                                                    )
+                                                                    .is_ok()
+                                                                });
+                                                        }
+                                                    });
+                                                });
+                                            });
                                         }
                                             }
                                         });

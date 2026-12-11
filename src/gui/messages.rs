@@ -2716,8 +2716,47 @@ pub(super) fn render_message_body(
                             Color32::from_rgba_unmultiplied(6, 10, 20, 88),
                         );
                     }
-                    if media_save_overlay(ui, resp.rect, Id::new(("photo_save", &msg.id, msg.ts)))
+                    if extract_photo_user_caption(msg).is_none()
+                        && !msg.time.is_empty()
+                        && resp.rect.width() >= 84.0
+                        && resp.rect.height() >= 48.0
                     {
+                        let ts_text = if msg.edited {
+                            format!("{} · đã sửa", msg.time)
+                        } else {
+                            msg.time.clone()
+                        };
+                        let ts_size = ui
+                            .fonts(|f| {
+                                f.layout_no_wrap(
+                                    ts_text.clone(),
+                                    FontId::proportional(10.5),
+                                    Color32::WHITE,
+                                )
+                                .size()
+                            });
+                        let pill_sz = Vec2::new(ts_size.x + 12.0, (ts_size.y + 4.0).max(18.0));
+                        let pill_rect = Rect::from_min_size(
+                            Pos2::new(
+                                resp.rect.right() - pill_sz.x - 8.0,
+                                resp.rect.bottom() - pill_sz.y - 7.0,
+                            ),
+                            pill_sz,
+                        );
+                        ui.painter().rect_filled(
+                            pill_rect,
+                            Rounding::same(8.0),
+                            Color32::from_rgba_unmultiplied(15, 23, 42, 180),
+                        );
+                        ui.painter().text(
+                            pill_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            ts_text,
+                            FontId::proportional(10.5),
+                            Color32::WHITE,
+                        );
+                    }
+                    if media_save_overlay(ui, resp.rect, Id::new(("photo_save", &msg.id, msg.ts))) {
                         body_action = Some(BubbleAction::SaveMedia {
                             url: open_target.clone(),
                             file_name: title_label.clone(),
@@ -5632,8 +5671,7 @@ pub(super) fn render_chat_bubble(
     let is_frameless_photo = is_photo_card
         && !has_photo_caption
         && !is_anti_recalled_msg
-        && quote_view.is_none()
-        && (msg.is_outgoing || !is_group);
+        && quote_view.is_none();
 
     let sender_is_name = !msg.sender.is_empty()
         && msg.sender != "0"
@@ -5879,16 +5917,16 @@ pub(super) fn render_chat_bubble(
     .max(quote_w)
     .min(max_text_width);
 
-    let h_margin = if is_frameless_photo && is_group {
-        6.0_f32
-    } else if has_sticker || is_frameless_photo {
+    let h_margin = if is_frameless_photo {
+        0.0_f32
+    } else if has_sticker {
         2.0_f32
     } else {
         12.0_f32
     };
-    let v_margin = if is_frameless_photo && is_group {
-        6.0_f32
-    } else if has_sticker || is_frameless_photo {
+    let v_margin = if is_frameless_photo {
+        0.0_f32
+    } else if has_sticker {
         2.0_f32
     } else {
         10.0_f32
@@ -6162,6 +6200,7 @@ pub(super) fn render_chat_bubble(
                                                 .size(12.0)
                                                 .strong(),
                                         )
+                                        .selectable(false)
                                         .sense(Sense::click()),
                                     )
                                     .on_hover_cursor(CursorIcon::PointingHand)
@@ -6171,7 +6210,7 @@ pub(super) fn render_chat_bubble(
                                         name: display_sender.to_string(),
                                     });
                                 }
-                                ui.add_space(2.0);
+                                ui.add_space(if is_frameless_photo { 4.0 } else { 2.0 });
                             }
                             quote_action = render_quote_block_with_media(
                                 ui,

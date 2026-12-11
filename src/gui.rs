@@ -1317,7 +1317,7 @@ pub fn is_newer_semver(remote: &str, current: &str) -> bool {
 
 /// Query GitHub Releases API (`/repos/ctdoteam1110/ctdozlite/releases/latest`) for updates.
 pub async fn check_github_release_cli() -> Result<UpdateCheckResult, String> {
-    worker::fetch_github_latest_release().await
+    worker::fetch_github_latest_release(AppSettings::read_receive_beta_from_disk()).await
 }
 
 #[derive(Debug, Clone)]
@@ -1647,6 +1647,8 @@ pub(crate) struct AppSettings {
     #[serde(default)]
     active_chat_folder: String,
     auto_check_updates: bool,
+    #[serde(default)]
+    receive_beta_updates: bool,
     skipped_update_version: String,
     proxy_url: String,
     multi_profile_name: String,
@@ -1735,6 +1737,7 @@ impl Default for AppSettings {
             chat_folders: Vec::new(),
             active_chat_folder: String::new(),
             auto_check_updates: true,
+            receive_beta_updates: false,
             skipped_update_version: String::new(),
             proxy_url: String::new(),
             multi_profile_name: "acc2".into(),
@@ -1792,6 +1795,14 @@ impl AppSettings {
         crate::storage_manager::set_storage_root(&settings.storage_root);
         settings
     }
+    fn read_receive_beta_from_disk() -> bool {
+        std::fs::read_to_string("app_settings.json")
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| v.get("receive_beta_updates").and_then(|b| b.as_bool()))
+            .unwrap_or(false)
+    }
+
 
     fn save(&self) {
         if let Ok(json) = serde_json::to_string_pretty(self) {
@@ -2944,6 +2955,7 @@ impl ZaloGuiApp {
         };
         #[cfg(windows)]
         worker::start_settings_writer(&gui_tx);
+        worker::set_receive_beta_updates(app.settings.receive_beta_updates);
         spawn_session_worker(session, gui_tx, cc.egui_ctx.clone());
         ensure_cjk_font(&cc.egui_ctx, thread_texts(&app.threads));
 
