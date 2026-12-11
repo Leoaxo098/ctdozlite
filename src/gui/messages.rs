@@ -8141,7 +8141,7 @@ mod preview_tests {
             })
             .collect();
         assert!(
-            texts.iter().any(|t| t == "Bài thuyết trình · PPT"),
+            texts.iter().any(|t| t == "Bài thuyết trình PPT"),
             "expected PowerPoint subtitle, got {texts:?}"
         );
         assert!(
