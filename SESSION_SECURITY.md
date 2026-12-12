@@ -2,8 +2,9 @@
 
 `session.json` stores live authentication credentials, session tokens (`zpw_sek`, `zpw_enk`), encryption keys, and hardware identifiers (IMEI) for your Zalo account.
 
-**Encryption at Rest (`v0.1.7-beta+`):**
+**Encryption at Rest (`v0.1.7+`, introduced in `v0.1.7-beta`):**
 - Local session files are encrypted on disk by `session_vault` (Windows DPAPI scoped to the current user; machine/user-bound AEAD key on macOS and Linux) so copying `session.json` to another machine cannot replay your account session.
+- Local history databases under `accounts/` (`accounts/<uin>_history.db`, SQLite schema v8) bind `owner_uin` via `storage_meta` and store summary-only thread metadata in `accounts/<uin>_threads.json`; never commit or share `accounts/` or `*.db*`.
 
 **Security Requirements:**
 - **Never commit** `session.json` to version control (ensure it remains in `.gitignore`).
