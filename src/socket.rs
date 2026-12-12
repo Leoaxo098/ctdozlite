@@ -325,6 +325,11 @@ impl Drop for ActiveConnGuard {
             if WS_ACTIVE_CONN_ID.load(std::sync::atomic::Ordering::Acquire) == conn_id {
                 WS_ACTIVE_AUTHED.store(false, std::sync::atomic::Ordering::Relaxed);
             }
+            if let Ok(mut g) = WS_OUTBOUND_TX.lock() {
+                if matches!(g.as_ref(), Some((held_id, _)) if *held_id == conn_id) {
+                    *g = None;
+                }
+            }
             clear_pending_sync_ack_waiters_for_conn(conn_id);
         }
     }

@@ -9,9 +9,11 @@ use flate2::Compression;
 use serde_json::{json, Value};
 use zalo_rust::gui::{phone_sync_completion_message, sync_failure_reason_label};
 use zalo_rust::history_sync::{
-    decompress_v1_xz_with_limit, decrypt_and_parse_v1_backup, validate_v1_toc_path,
-    verify_v1_backup_checksum, LimitedWriter, PhoneSyncProtocol, PhoneSyncReport, TempDirGuard,
-    MAX_V1_BACKUP_FILES,
+    decompress_v1_xz_with_limit, decrypt_and_parse_v1_backup, finish_phone_sync,
+    reset_for_account_switch, try_begin_phone_sync, validate_v1_toc_path,
+    verify_v1_backup_checksum, BeginPhoneSyncOutcome, LimitedWriter, PhoneSyncProtocol,
+    PhoneSyncReport, SyncV2Keys, TempDirGuard, MAX_V1_BACKUP_FILES, MAX_V1_TOC_NAME_LEN,
+    PHONE_SYNC_IS_MANUAL, PHONE_SYNC_RUNNING,
 };
 use zalo_rust::store::{MessageStore, StoredMessage, StoredThread};
 use zalo_rust::sync_proto::{
@@ -834,5 +836,126 @@ fn committed_phone_imports_for_run_excludes_prior_counts_on_cloud_only() {
     let _ = add_sync_v2_imported_count(42);
     assert_eq!(committed_phone_imports_for_run(true), 42);
     assert_eq!(committed_phone_imports_for_run(false), 0);
+    reset_for_account_switch();
+}
+
+#[test]
+fn v1_toc_rejects_sidecars_oversized_duplicates_and_truncation() {
+    let long_name = format!("{}.db", "1".repeat(MAX_V1_TOC_NAME_LEN + 1));
+    for bad in [
+        "100001.db-wal",
+        "100001.db-journal",
+        "100001.db-shm",
+        "100001.db:stream",
+        "evil.txt",
+        "notdigits.db",
+        ".db",
+        "group_.db",
+        "-100.db",
+        long_name.as_str(),
+    ] {
+        assert!(
+            validate_v1_toc_path(bad).is_err(),
+            "expected validate_v1_toc_path to reject {bad:?}"
+        );
+    }
+
+    let raw_key = [0x5A_u8; 16];
+    let xz_blob = compress_xz(b"SQLITE_FAKE_FRIEND_DB");
+
+    let dup_plain = build_v1_plaintext_container(
+        &[("100001.db", 10), ("threads/100001.db", 10)],
+        &xz_blob,
+    );
+    let dup_crypt = encrypt_v1_zdb_container(&dup_plain, &raw_key);
+    let dup_err = decrypt_and_parse_v1_backup(&dup_crypt, &raw_key, 1024 * 1024)
+        .err()
+        .expect("duplicate TOC filenames must be rejected");
+    assert!(dup_err.to_string().contains("duplicate"));
+
+    let mut trunc_plain = Vec::new();
+    trunc_plain.extend_from_slice(b"ZDB4.0\0");
+    trunc_plain.extend_from_slice(&[0_u8; 7]);
+    trunc_plain.extend_from_slice(&2_u32.to_be_bytes());
+    let name = b"100001.db";
+    trunc_plain.extend_from_slice(&(name.len() as u32).to_be_bytes());
+    trunc_plain.extend_from_slice(name);
+    trunc_plain.extend_from_slice(&10_u32.to_be_bytes());
+    trunc_plain.extend_from_slice(&200_u32.to_be_bytes());
+    while trunc_plain.len() < 48 {
+        trunc_plain.push(0);
+    }
+    let trunc_crypt = encrypt_v1_zdb_container(&trunc_plain, &raw_key);
+    let trunc_err = decrypt_and_parse_v1_backup(&trunc_crypt, &raw_key, 1024 * 1024)
+        .err()
+        .expect("truncated TOC must fail instead of silently stopping");
+    assert!(trunc_err.to_string().contains("truncated V1 backup TOC"));
+}
+
+#[test]
+fn sync_v2_keys_debug_redacts_private_hex_keys() {
+    let keys = SyncV2Keys {
+        ik_pub: "pub_ik_visible".to_string(),
+        ik_priv: "secret_ik_hex_value".to_string(),
+        ek_pub: "pub_ek_visible".to_string(),
+        ek_priv: "secret_ek_hex_value".to_string(),
+    };
+    let dbg = format!("{keys:?}");
+    assert!(dbg.contains("pub_ik_visible"));
+    assert!(dbg.contains("pub_ek_visible"));
+    assert!(dbg.contains("[REDACTED]"));
+    assert!(!dbg.contains("secret_ik_hex_value"));
+    assert!(!dbg.contains("secret_ek_hex_value"));
+}
+
+#[test]
+fn phone_sync_epoch_token_blocks_cross_account_stale_completion_race() {
+    use std::sync::atomic::Ordering;
+    let _guard = SYNC_GLOBAL_STATE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    use zalo_rust::account_manager::{account_epoch, set_active_uin};
+
+    reset_for_account_switch();
+    set_active_uin("race_acct_a");
+    let epoch_a = account_epoch();
+
+    let token_a = match try_begin_phone_sync(epoch_a, false) {
+        BeginPhoneSyncOutcome::Started(t) => t,
+        other => panic!("expected Started for epoch_a, got {other:?}"),
+    };
+    assert!(PHONE_SYNC_RUNNING.load(Ordering::SeqCst));
+    assert!(!PHONE_SYNC_IS_MANUAL.load(Ordering::SeqCst));
+    assert_eq!(
+        try_begin_phone_sync(epoch_a, true),
+        BeginPhoneSyncOutcome::Busy { is_manual: false }
+    );
+
+    set_active_uin("race_acct_b");
+    reset_for_account_switch();
+    assert!(!PHONE_SYNC_RUNNING.load(Ordering::SeqCst));
+    assert_eq!(
+        try_begin_phone_sync(epoch_a, true),
+        BeginPhoneSyncOutcome::StaleEpoch
+    );
+
+    let epoch_b = account_epoch();
+    let token_b = match try_begin_phone_sync(epoch_b, true) {
+        BeginPhoneSyncOutcome::Started(t) => t,
+        other => panic!("expected Started for epoch_b, got {other:?}"),
+    };
+    assert!(PHONE_SYNC_RUNNING.load(Ordering::SeqCst));
+    assert!(PHONE_SYNC_IS_MANUAL.load(Ordering::SeqCst));
+
+    finish_phone_sync(token_a);
+    assert!(
+        PHONE_SYNC_RUNNING.load(Ordering::SeqCst),
+        "stale token from prior account epoch must not clear new account's active flag"
+    );
+    assert!(PHONE_SYNC_IS_MANUAL.load(Ordering::SeqCst));
+
+    finish_phone_sync(token_b);
+    assert!(!PHONE_SYNC_RUNNING.load(Ordering::SeqCst));
+    assert!(!PHONE_SYNC_IS_MANUAL.load(Ordering::SeqCst));
     reset_for_account_switch();
 }

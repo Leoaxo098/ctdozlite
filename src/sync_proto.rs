@@ -20,6 +20,27 @@ use crate::store::StoredMessage;
 /// Maximum decompressed size allowed for a single Sync V2 payload (64 MiB).
 pub const MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 
+/// Maximum conversation records allowed in a single [`Sync2ConversationChunk`].
+pub const MAX_CONVERSATIONS_PER_CHUNK: usize = 100_000;
+
+/// Maximum partition records allowed in a single [`Sync2MessageChunk`].
+pub const MAX_PARTITIONS_PER_CHUNK: usize = 65_536;
+
+/// Maximum total messages allowed across all partitions in one [`Sync2MessageChunk`].
+pub const MAX_MESSAGES_PER_CHUNK: usize = 500_000;
+
+/// Maximum attachments allowed on a single [`Sync2MessageRecord`].
+pub const MAX_ATTACHS_PER_MESSAGE: usize = 1_024;
+
+/// Maximum mentions allowed on a single [`Sync2MessageRecord`].
+pub const MAX_MENTIONS_PER_MESSAGE: usize = 2_048;
+
+/// Maximum total attachments allowed across one [`Sync2MessageChunk`].
+pub const MAX_ATTACHS_PER_CHUNK: usize = 500_000;
+
+/// Maximum total mentions allowed across one [`Sync2MessageChunk`].
+pub const MAX_MENTIONS_PER_CHUNK: usize = 500_000;
+
 /// Version constant for friend-accept ECard messages (`VERSION_ECARD_NEW_FR`).
 pub const VERSION_ECARD_NEW_FR: i32 = 1;
 
@@ -704,10 +725,38 @@ pub fn try_decompress_sync_payload_with_limit(
     buf: &[u8],
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
+    match try_decompress_sync_payload_inner(buf, max_bytes)? {
+        Some(decoded) => Ok(decoded),
+        None => Ok(buf.to_vec()),
+    }
+}
+
+/// Owned-buffer counterpart of [`try_decompress_sync_payload_with_limit`].
+///
+/// Moves `buf` out without cloning when no recognized compression wrapper is
+/// present or when falling back to raw bytes within `max_bytes`.
+///
+/// # Errors
+/// Returns an error when a compressed stream expands beyond `max_bytes` or an
+/// uncompressed payload exceeds `max_bytes`.
+pub fn try_decompress_sync_payload_owned_with_limit(
+    buf: Vec<u8>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    match try_decompress_sync_payload_inner(&buf, max_bytes)? {
+        Some(decoded) => Ok(decoded),
+        None => Ok(buf),
+    }
+}
+
+fn try_decompress_sync_payload_inner(
+    buf: &[u8],
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, String> {
     if buf.len() >= 4 && buf[0] == 0x28 && buf[1] == 0xb5 && buf[2] == 0x2f && buf[3] == 0xfd {
         if let Ok(decoder) = zstd::stream::read::Decoder::new(Cursor::new(buf)) {
             match read_bounded_stream(decoder, max_bytes) {
-                Ok(decoded) => return Ok(decoded),
+                Ok(decoded) => return Ok(Some(decoded)),
                 Err(Some(limit)) => {
                     return Err(format!(
                         "payload sync zstd vượt quá giới hạn giải nén ({limit} bytes)"
@@ -719,7 +768,7 @@ pub fn try_decompress_sync_payload_with_limit(
                             "payload sync vượt quá giới hạn kích thước ({max_bytes} bytes)"
                         ));
                     }
-                    return Ok(buf.to_vec());
+                    return Ok(None);
                 }
             }
         }
@@ -728,11 +777,11 @@ pub fn try_decompress_sync_payload_with_limit(
                 "payload sync vượt quá giới hạn kích thước ({max_bytes} bytes)"
             ));
         }
-        return Ok(buf.to_vec());
+        return Ok(None);
     }
     if buf.len() >= 2 && buf[0] == 0x1f && buf[1] == 0x8b {
         match read_bounded_stream(flate2::read::GzDecoder::new(buf), max_bytes) {
-            Ok(decoded) => return Ok(decoded),
+            Ok(decoded) => return Ok(Some(decoded)),
             Err(Some(limit)) => {
                 return Err(format!(
                     "payload sync gzip vượt quá giới hạn giải nén ({limit} bytes)"
@@ -744,13 +793,13 @@ pub fn try_decompress_sync_payload_with_limit(
                         "payload sync vượt quá giới hạn kích thước ({max_bytes} bytes)"
                     ));
                 }
-                return Ok(buf.to_vec());
+                return Ok(None);
             }
         }
     }
     if buf.len() >= 2 && buf[0] == 0x78 {
         match read_bounded_stream(flate2::read::ZlibDecoder::new(buf), max_bytes) {
-            Ok(decoded) => return Ok(decoded),
+            Ok(decoded) => return Ok(Some(decoded)),
             Err(Some(limit)) => {
                 return Err(format!(
                     "payload sync zlib vượt quá giới hạn giải nén ({limit} bytes)"
@@ -764,7 +813,7 @@ pub fn try_decompress_sync_payload_with_limit(
             "payload sync vượt quá giới hạn kích thước ({max_bytes} bytes)"
         ));
     }
-    Ok(buf.to_vec())
+    Ok(None)
 }
 
 /// Auto-detect and decompress a Sync V2 payload up to [`MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES`].
@@ -862,10 +911,59 @@ fn skip_unknown_field(buf: &[u8], wire_type: u64, pos: &mut usize) -> Result<(),
     }
 }
 
+#[derive(Debug, Default)]
+struct MessageDecodeBudget {
+    messages: usize,
+    attachs: usize,
+    mentions: usize,
+}
+
+impl MessageDecodeBudget {
+    fn push_message(&mut self) -> Result<(), String> {
+        if self.messages >= MAX_MESSAGES_PER_CHUNK {
+            return Err(format!(
+                "sync message chunk exceeded MAX_MESSAGES_PER_CHUNK ({MAX_MESSAGES_PER_CHUNK})"
+            ));
+        }
+        self.messages += 1;
+        Ok(())
+    }
+
+    fn push_attach(&mut self, msg_attach_count: usize) -> Result<(), String> {
+        if msg_attach_count >= MAX_ATTACHS_PER_MESSAGE {
+            return Err(format!(
+                "sync message exceeded MAX_ATTACHS_PER_MESSAGE ({MAX_ATTACHS_PER_MESSAGE})"
+            ));
+        }
+        if self.attachs >= MAX_ATTACHS_PER_CHUNK {
+            return Err(format!(
+                "sync message chunk exceeded MAX_ATTACHS_PER_CHUNK ({MAX_ATTACHS_PER_CHUNK})"
+            ));
+        }
+        self.attachs += 1;
+        Ok(())
+    }
+
+    fn push_mention(&mut self, msg_mention_count: usize) -> Result<(), String> {
+        if msg_mention_count >= MAX_MENTIONS_PER_MESSAGE {
+            return Err(format!(
+                "sync message exceeded MAX_MENTIONS_PER_MESSAGE ({MAX_MENTIONS_PER_MESSAGE})"
+            ));
+        }
+        if self.mentions >= MAX_MENTIONS_PER_CHUNK {
+            return Err(format!(
+                "sync message chunk exceeded MAX_MENTIONS_PER_CHUNK ({MAX_MENTIONS_PER_CHUNK})"
+            ));
+        }
+        self.mentions += 1;
+        Ok(())
+    }
+}
+
 /// Decode `Sync2.Conversation.SyncChunk` (`Ho1Y`).
 ///
 /// # Errors
-/// Returns an error if the protobuf wire framing is malformed or truncated.
+/// Returns an error if the protobuf wire framing is malformed, truncated, or exceeds [`MAX_CONVERSATIONS_PER_CHUNK`].
 pub fn decode_sync2_conversation_chunk(bytes: &[u8]) -> Result<Sync2ConversationChunk, String> {
     let mut pos = 0_usize;
     let mut chunk = Sync2ConversationChunk::default();
@@ -878,6 +976,11 @@ pub fn decode_sync2_conversation_chunk(bytes: &[u8]) -> Result<Sync2Conversation
                 chunk.platform = u32::try_from(read_varint(bytes, &mut pos)?).unwrap_or(0);
             }
             (2, 2) => {
+                if chunk.conversations.len() >= MAX_CONVERSATIONS_PER_CHUNK {
+                    return Err(format!(
+                        "sync conversation chunk exceeded MAX_CONVERSATIONS_PER_CHUNK ({MAX_CONVERSATIONS_PER_CHUNK})"
+                    ));
+                }
                 let slice = read_len_delimited(bytes, &mut pos)?;
                 chunk
                     .conversations
@@ -913,10 +1016,11 @@ fn decode_sync2_conversation_record(bytes: &[u8]) -> Result<Sync2ConversationRec
 /// Decode `Sync2.Message.SyncChunk` (`1y5R`).
 ///
 /// # Errors
-/// Returns an error if the protobuf wire framing is malformed or truncated.
+/// Returns an error if the protobuf wire framing is malformed, truncated, or exceeds element caps.
 pub fn decode_sync2_message_chunk(bytes: &[u8]) -> Result<Sync2MessageChunk, String> {
     let mut pos = 0_usize;
     let mut chunk = Sync2MessageChunk::default();
+    let mut budget = MessageDecodeBudget::default();
     while pos < bytes.len() {
         let tag = read_varint(bytes, &mut pos)?;
         let field = tag >> 3;
@@ -926,8 +1030,15 @@ pub fn decode_sync2_message_chunk(bytes: &[u8]) -> Result<Sync2MessageChunk, Str
                 chunk.platform = u32::try_from(read_varint(bytes, &mut pos)?).unwrap_or(0);
             }
             (2, 2) => {
+                if chunk.partitions.len() >= MAX_PARTITIONS_PER_CHUNK {
+                    return Err(format!(
+                        "sync message chunk exceeded MAX_PARTITIONS_PER_CHUNK ({MAX_PARTITIONS_PER_CHUNK})"
+                    ));
+                }
                 let slice = read_len_delimited(bytes, &mut pos)?;
-                chunk.partitions.push(decode_sync2_partition(slice)?);
+                chunk
+                    .partitions
+                    .push(decode_sync2_partition(slice, &mut budget)?);
             }
             _ => skip_unknown_field(bytes, wire, &mut pos)?,
         }
@@ -935,7 +1046,10 @@ pub fn decode_sync2_message_chunk(bytes: &[u8]) -> Result<Sync2MessageChunk, Str
     Ok(chunk)
 }
 
-fn decode_sync2_partition(bytes: &[u8]) -> Result<Sync2PartitionRecord, String> {
+fn decode_sync2_partition(
+    bytes: &[u8],
+    budget: &mut MessageDecodeBudget,
+) -> Result<Sync2PartitionRecord, String> {
     let mut pos = 0_usize;
     let mut part = Sync2PartitionRecord::default();
     while pos < bytes.len() {
@@ -945,8 +1059,9 @@ fn decode_sync2_partition(bytes: &[u8]) -> Result<Sync2PartitionRecord, String> 
         match (field, wire) {
             (1, 2) => part.id = read_utf8_string(bytes, &mut pos)?,
             (2, 2) => {
+                budget.push_message()?;
                 let slice = read_len_delimited(bytes, &mut pos)?;
-                part.messages.push(decode_sync2_message(slice)?);
+                part.messages.push(decode_sync2_message(slice, budget)?);
             }
             _ => skip_unknown_field(bytes, wire, &mut pos)?,
         }
@@ -954,7 +1069,10 @@ fn decode_sync2_partition(bytes: &[u8]) -> Result<Sync2PartitionRecord, String> 
     Ok(part)
 }
 
-fn decode_sync2_message(bytes: &[u8]) -> Result<Sync2MessageRecord, String> {
+fn decode_sync2_message(
+    bytes: &[u8],
+    budget: &mut MessageDecodeBudget,
+) -> Result<Sync2MessageRecord, String> {
     let mut pos = 0_usize;
     let mut msg = Sync2MessageRecord::default();
     while pos < bytes.len() {
@@ -972,7 +1090,7 @@ fn decode_sync2_message(bytes: &[u8]) -> Result<Sync2MessageRecord, String> {
             (7, 2) => msg.content = read_utf8_string(bytes, &mut pos)?,
             (8, 2) => {
                 let slice = read_len_delimited(bytes, &mut pos)?;
-                msg.meta = Some(decode_sync2_metadata(slice)?);
+                msg.meta = Some(decode_sync2_metadata(slice, budget)?);
             }
             _ => skip_unknown_field(bytes, wire, &mut pos)?,
         }
@@ -980,7 +1098,10 @@ fn decode_sync2_message(bytes: &[u8]) -> Result<Sync2MessageRecord, String> {
     Ok(msg)
 }
 
-fn decode_sync2_metadata(bytes: &[u8]) -> Result<Sync2MetaData, String> {
+fn decode_sync2_metadata(
+    bytes: &[u8],
+    budget: &mut MessageDecodeBudget,
+) -> Result<Sync2MetaData, String> {
     let mut pos = 0_usize;
     let mut meta = Sync2MetaData::default();
     while pos < bytes.len() {
@@ -989,10 +1110,12 @@ fn decode_sync2_metadata(bytes: &[u8]) -> Result<Sync2MetaData, String> {
         let wire = tag & 0x07;
         match (field, wire) {
             (1, 2) => {
+                budget.push_attach(meta.attachs.len())?;
                 let slice = read_len_delimited(bytes, &mut pos)?;
                 meta.attachs.push(decode_sync2_attach(slice)?);
             }
             (2, 2) => {
+                budget.push_mention(meta.mentions.len())?;
                 let slice = read_len_delimited(bytes, &mut pos)?;
                 meta.mentions.push(decode_sync2_mention(slice)?);
             }
@@ -1903,7 +2026,16 @@ pub fn sync2_message_to_stored_message(
     let sender_name = if is_outgoing {
         my_name.to_owned()
     } else {
-        peer_thread_name.to_owned()
+        let trimmed = peer_thread_name.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("Hội thoại ")
+            || trimmed.starts_with("Người dùng ")
+            || trimmed.chars().all(|c| c.is_ascii_digit())
+        {
+            String::new()
+        } else {
+            trimmed.to_owned()
+        }
     };
     let real_sender_id = if is_outgoing {
         if self_uid.trim().is_empty() {
@@ -2302,6 +2434,12 @@ pub fn sync2_message_to_stored_message(
         }
     }
 
+    if !normalized.cli_msg_id.is_empty() && normalized.cli_msg_id != "0" {
+        raw_meta.insert(
+            "cli_msg_id".to_owned(),
+            Value::String(normalized.cli_msg_id.clone()),
+        );
+    }
     let raw_json = if raw_meta.is_empty() {
         String::new()
     } else {

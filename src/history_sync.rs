@@ -7,17 +7,20 @@
 //!   drains `lp_chat` multi-batch queues (`getChatFromPolling`), batch-queries `/api/preloadconvers/get-last-msgs`
 //!   across all 1-1 and group threads in 25-thread chunks, and syncs recent cloud/group history into `zalo_history.db`.
 
+use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
+use zeroize::{Zeroize as _, ZeroizeOnDrop, Zeroizing};
 
 use crate::chat::{self, Sync2QuerySpec, Sync2RequestType, Thread};
 use crate::session::Session;
 use crate::store::{self, MessageStore, StoredMessage, StoredThread};
 pub use crate::sync_proto::{
     decompress_sync_payload, format_sync_v2_call_text, parse_colon_duration_secs,
-    try_decompress_sync_payload_with_limit, MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES,
+    try_decompress_sync_payload_owned_with_limit, try_decompress_sync_payload_with_limit,
+    MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES,
 };
 use crate::sync_proto::{
     backfill_sync2_partition_quotes, decode_sync2_conversation_chunk, decode_sync2_message_chunk,
@@ -55,6 +58,76 @@ pub static PHONE_SYNC_RUNNING: AtomicBool = AtomicBool::new(false);
 /// True when the active phone sync was explicitly triggered by the user (`send_phone_prompt = true`).
 pub static PHONE_SYNC_IS_MANUAL: AtomicBool = AtomicBool::new(false);
 pub(crate) static PHONE_SYNC_V1_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Opaque token identifying a single active Phone Sync execution for one `account_epoch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhoneSyncRunToken {
+    run_id: u64,
+    account_epoch: u64,
+}
+
+/// Outcome of [`try_begin_phone_sync`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BeginPhoneSyncOutcome {
+    Started(PhoneSyncRunToken),
+    Busy { is_manual: bool },
+    StaleEpoch,
+}
+
+struct PhoneSyncControlState {
+    next_run_id: u64,
+    active: Option<(u64, u64, bool)>,
+}
+
+static PHONE_SYNC_CONTROL: std::sync::Mutex<PhoneSyncControlState> =
+    std::sync::Mutex::new(PhoneSyncControlState {
+        next_run_id: 1,
+        active: None,
+    });
+
+/// Atomically acquire Phone Sync ownership for `account_epoch`, syncing `PHONE_SYNC_*` flags.
+pub fn try_begin_phone_sync(account_epoch: u64, is_manual: bool) -> BeginPhoneSyncOutcome {
+    if crate::account_manager::account_epoch() != account_epoch {
+        return BeginPhoneSyncOutcome::StaleEpoch;
+    }
+    let mut ctrl = PHONE_SYNC_CONTROL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if crate::account_manager::account_epoch() != account_epoch {
+        return BeginPhoneSyncOutcome::StaleEpoch;
+    }
+    if let Some((_, active_epoch, active_manual)) = ctrl.active {
+        if active_epoch == account_epoch {
+            return BeginPhoneSyncOutcome::Busy {
+                is_manual: active_manual,
+            };
+        }
+    }
+    let run_id = ctrl.next_run_id;
+    ctrl.next_run_id = ctrl.next_run_id.wrapping_add(1).max(1);
+    ctrl.active = Some((run_id, account_epoch, is_manual));
+    PHONE_SYNC_IS_MANUAL.store(is_manual, Ordering::SeqCst);
+    PHONE_SYNC_CANCEL.store(false, Ordering::SeqCst);
+    PHONE_SYNC_RUNNING.store(true, Ordering::SeqCst);
+    BeginPhoneSyncOutcome::Started(PhoneSyncRunToken {
+        run_id,
+        account_epoch,
+    })
+}
+
+/// Release Phone Sync ownership if `token` is still the active run.
+pub fn finish_phone_sync(token: PhoneSyncRunToken) {
+    let mut ctrl = PHONE_SYNC_CONTROL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if ctrl.active.is_some_and(|(active_id, active_epoch, _)| {
+        active_id == token.run_id && active_epoch == token.account_epoch
+    }) {
+        ctrl.active = None;
+        PHONE_SYNC_IS_MANUAL.store(false, Ordering::SeqCst);
+        PHONE_SYNC_RUNNING.store(false, Ordering::SeqCst);
+    }
+}
 
 struct PhoneSyncV1Request;
 
@@ -817,12 +890,14 @@ async fn start_sync_v2_session_with_queries(
 /// Dispose a Sync V2 session over WS `cmd 591` and remove it from both the typed registry
 /// and legacy compatibility maps.
 async fn dispose_sync_v2_session(sync_id: &str, reason: u8) {
-    let _ = crate::socket::send_sync_ack_delete_and_wait(sync_id, reason).await;
-    SyncSessionRegistry::global().remove_session(sync_id);
+    let _ = SyncSessionRegistry::global().remove_session(sync_id);
     remove_sync_v2_session(sync_id);
     clear_sync_v2_conv_session(sync_id);
     if active_v2_sync_id().as_deref() == Some(sync_id) {
         set_active_v2_sync_id(None);
+    }
+    if mark_stale_sync_v2_disposed(sync_id) {
+        let _ = crate::socket::send_sync_ack_delete_and_wait(sync_id, reason).await;
     }
 }
 
@@ -1617,14 +1692,28 @@ where
             }
         }
     }
+    if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
+        let _ = chat::cancel_phone_sync(s, &pub_key).await;
+        let committed = committed_phone_imports_for_run(send_phone_prompt);
+        return Ok(PhoneSyncReport {
+            protocol,
+            added: committed,
+            phone_added: committed,
+            conversations_discovered,
+            failure_reason: Some(SyncFailureReason::UserCancelled),
+            warnings,
+            ..PhoneSyncReport::default()
+        });
+    }
     // Phase 1b: Synchronize pinned conversations from server (/api/pinconvers/list, #87)
     on_progress(
         0.18,
         "📌 Đang đồng bộ danh sách hội thoại đã ghim từ máy chủ Zalo…".to_string(),
     );
     if let Ok(pinned_val) = chat::get_pinned(s).await {
-        let pinned_ids = chat::parse_pinned_conversations(&pinned_val);
-        chat::apply_pinned_threads(threads, &pinned_ids);
+        if let Some(pinned_ids) = chat::parse_pinned_conversations_checked(&pinned_val) {
+            chat::apply_pinned_threads(threads, &pinned_ids);
+        }
     }
 
     if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
@@ -1702,9 +1791,10 @@ where
             sync_error_summary(&error)
         )),
     }
+    chat::prune_invalid_placeholder_threads(threads);
     let known_ids: Vec<String> = threads
         .iter()
-        .filter(|t| !t.id.is_empty())
+        .filter(|t| !t.id.is_empty() && chat::is_valid_numeric_thread_id(&t.id))
         .map(|t| {
             if t.is_group && !t.id.starts_with('g') && !t.id.starts_with("group_") {
                 format!("g{}", t.id)
@@ -1818,13 +1908,16 @@ where
     let db_path_clone = db_path.clone();
     let uin_for_cache = uin_str.clone();
     let (db_added, hydrated_threads) = tokio::task::spawn_blocking(move || -> Result<(usize, Vec<Thread>)> {
-        let mut st = MessageStore::open(&db_path_clone)?;
-        let n = store::persist_threads(&mut st, &snapshot)?;
-        // Hydrate ngược từ SQLite để nạp toàn bộ tin nhắn 1-1 & nhóm vừa giải mã
-        // từ Sync V2/V1 trước khi ghi `accounts/<uin>_threads.json`.
-        let _ = st.hydrate_threads(&mut snapshot, 100);
-        chat::save_threads_cache_for(&uin_for_cache, &snapshot);
-        Ok((n, snapshot))
+        chat::with_account_storage_lock(|| {
+            let mut st = MessageStore::open(&db_path_clone)?;
+            if crate::account_manager::is_safe_uin(&uin_for_cache) {
+                st.ensure_storage_owner(&uin_for_cache)?;
+            }
+            let n = store::persist_threads(&mut st, &snapshot)?;
+            let _ = st.hydrate_threads(&mut snapshot, 100);
+            chat::save_threads_cache_for(&uin_for_cache, &snapshot);
+            Ok((n, snapshot))
+        })
     })
     .await??;
     *threads = hydrated_threads;
@@ -1872,6 +1965,8 @@ pub const MAX_V1_BACKUP_COMPRESSED_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_V1_BACKUP_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum number of TOC entries accepted in a V1 mobile backup container.
 pub const MAX_V1_BACKUP_FILES: usize = 100_000;
+/// Maximum byte length accepted for a single V1 backup TOC entry name.
+pub const MAX_V1_TOC_NAME_LEN: usize = 1024;
 /// Download timeout for V1 mobile backup containers (`60_000 ms`).
 const V1_BACKUP_DOWNLOAD_TIMEOUT: Duration = Duration::from_millis(60_000);
 
@@ -1922,19 +2017,36 @@ pub struct TempDirGuard {
 }
 
 impl TempDirGuard {
-    /// Create a new unique temporary directory under `std::env::temp_dir()`.
+    /// Create a new unique temporary directory under `std::env::temp_dir()` with CSPRNG suffix
+    /// and exclusive `create` (`0o700` on Unix from creation).
     pub fn create(prefix: &str) -> Result<Self> {
-        let path = std::env::temp_dir().join(format!(
-            "{prefix}_{}",
-            crate::param_cipher::random_hex(8)
-        ));
-        std::fs::create_dir_all(&path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+        let base = std::env::temp_dir();
+        let mut last_err: Option<std::io::Error> = None;
+        for _ in 0..8 {
+            let mut entropy = [0_u8; 16];
+            getrandom::fill(&mut entropy)
+                .map_err(|e| anyhow::anyhow!("CSPRNG failed creating temp dir: {e}"))?;
+            let path = base.join(format!("{prefix}_{}", hex_encode(&entropy)));
+            #[cfg(unix)]
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(not(unix))]
+            let builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(err);
+                }
+                Err(err) => return Err(err.into()),
+            }
         }
-        Ok(Self { path })
+        Err(last_err
+            .unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "temp dir collision"))
+            .into())
     }
 
     /// Wrap an existing directory path so it is deleted when this guard drops.
@@ -1963,7 +2075,7 @@ pub struct ParsedV1Backup {
 }
 
 fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return None;
     }
     let bytes = hex.as_bytes();
@@ -2019,6 +2131,9 @@ pub fn validate_v1_toc_path(raw_name: &str) -> Result<String> {
     if raw_name.is_empty() {
         return Ok(String::new());
     }
+    if raw_name.len() > MAX_V1_TOC_NAME_LEN {
+        anyhow::bail!("V1 backup TOC path exceeds maximum length ({MAX_V1_TOC_NAME_LEN})");
+    }
     if raw_name.contains('\0') {
         anyhow::bail!("V1 backup TOC path contains NUL byte");
     }
@@ -2048,6 +2163,13 @@ pub fn validate_v1_toc_path(raw_name: &str) -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("V1 backup TOC path has no valid file name"))?;
     if safe_name == "." || safe_name == ".." {
         anyhow::bail!("V1 backup TOC path resolves to invalid file name");
+    }
+    let stem = safe_name
+        .strip_suffix(".db")
+        .ok_or_else(|| anyhow::anyhow!("V1 backup TOC file name must end with .db"))?;
+    let digits = stem.strip_prefix("group_").unwrap_or(stem);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        anyhow::bail!("V1 backup TOC file name must match <digits>.db or group_<digits>.db");
     }
     Ok(safe_name.to_owned())
 }
@@ -2129,25 +2251,33 @@ pub fn decrypt_and_parse_v1_backup(
     }
 
     let mut toc = Vec::with_capacity(n_files.min(1024));
+    let mut seen_names = std::collections::HashSet::with_capacity(n_files.min(1024));
     let mut fids = Vec::new();
     let mut gids = Vec::new();
 
     for _ in 0..n_files {
         if offset + 4 > decrypted.len() {
-            break;
+            anyhow::bail!("truncated V1 backup TOC entry: missing name length");
         }
         let name_len = u32::from_be_bytes(decrypted[offset..offset + 4].try_into()?) as usize;
         offset += 4;
+        if name_len > MAX_V1_TOC_NAME_LEN {
+            anyhow::bail!(
+                "V1 backup TOC name length exceeds limit ({name_len} > {MAX_V1_TOC_NAME_LEN})"
+            );
+        }
         let Some(name_end) = offset.checked_add(name_len) else {
             anyhow::bail!("V1 backup TOC name length overflow");
         };
         if name_end > decrypted.len() {
-            break;
+            anyhow::bail!("truncated V1 backup TOC entry: missing name bytes");
         }
-        let raw_name = String::from_utf8_lossy(&decrypted[offset..name_end]).to_string();
+        let raw_name = std::str::from_utf8(&decrypted[offset..name_end])
+            .map_err(|_| anyhow::anyhow!("V1 backup TOC name is not valid UTF-8"))?
+            .to_owned();
         offset = name_end;
         if offset + 4 > decrypted.len() {
-            break;
+            anyhow::bail!("truncated V1 backup TOC entry: missing entry size");
         }
         let size = u32::from_be_bytes(decrypted[offset..offset + 4].try_into()?) as usize;
         offset += 4;
@@ -2162,6 +2292,9 @@ pub fn decrypt_and_parse_v1_backup(
         if safe_name.is_empty() {
             toc.push((String::new(), size));
             continue;
+        }
+        if !seen_names.insert(safe_name.clone()) {
+            anyhow::bail!("duplicate V1 backup TOC entry: {safe_name}");
         }
         let stem = safe_name.trim_end_matches(".db");
         if let Some(rest) = stem.strip_prefix("group_") {
@@ -2209,7 +2342,6 @@ pub async fn import_mobile_backup_container_with_checksum(
 ) -> Result<usize> {
     use base64::Engine;
     use rsa::Pkcs1v15Encrypt;
-    use rusqlite::Connection;
     use serde_json::json;
     use std::collections::{HashMap, HashSet};
     use zeroize::Zeroize;
@@ -2320,10 +2452,21 @@ pub async fn import_mobile_backup_container_with_checksum(
                     stem.parse::<i64>().ok()
                 };
                 let temp_db_path = temp_dir_guard.path().join(name);
-                if std::fs::write(&temp_db_path, db_bytes).is_err() {
+                let mut open_opts = std::fs::OpenOptions::new();
+                open_opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    open_opts.mode(0o600);
+                }
+                let Ok(mut temp_file) = open_opts.open(&temp_db_path) else {
+                    continue;
+                };
+                if std::io::Write::write_all(&mut temp_file, db_bytes).is_err() {
                     continue;
                 }
-                if let Ok(conn) = Connection::open(&temp_db_path) {
+                drop(temp_file);
+                if let Ok(conn) = open_untrusted_v1_sqlite(&temp_db_path) {
                     if let Ok(mut stmt) =
                         conn.prepare("SELECT DISTINCT SenderId FROM ChatContent WHERE SenderId > 0")
                     {
@@ -2349,6 +2492,7 @@ pub async fn import_mobile_backup_container_with_checksum(
         })
         .await??;
 
+    let requested_fids: HashSet<i64> = fids.iter().copied().collect();
     let mut fid_to_uid: HashMap<i64, String> = HashMap::new();
     let mut id_map: HashMap<String, String> = HashMap::new();
     let fid_chunks: Vec<&[i64]> = if all_fids.is_empty() {
@@ -2382,7 +2526,7 @@ pub async fn import_mobile_backup_container_with_checksum(
                         let tid_str = tid.trim().to_string();
                         if !tid_str.is_empty() {
                             fid_to_uid.insert(*fid, tid_str.clone());
-                            if fids.contains(fid) {
+                            if requested_fids.contains(fid) {
                                 id_map.insert(format!("{fid}.db"), tid_str);
                             }
                         }
@@ -2409,10 +2553,15 @@ pub async fn import_mobile_backup_container_with_checksum(
         .map(|l| l.display_name.clone())
         .unwrap_or_else(|| "Tôi".into());
 
+    let _batch_guard = SYNC_V2_BATCH_LOCK.lock().await;
     let total_imported = tokio::task::spawn_blocking(move || -> Result<usize> {
         let _temp_guard = temp_dir_guard;
+        crate::chat::with_account_storage_lock(|| {
         let db_path = crate::store::db_path_for_account(&uin);
         let mut store = crate::store::MessageStore::open(&db_path)?;
+        if crate::account_manager::is_safe_uin(&uin) {
+            store.ensure_storage_owner(&uin)?;
+        }
         let mut cached_threads = crate::chat::load_threads_cache_for(&uin);
         let mut pending_messages: Vec<crate::store::StoredMessage> = Vec::new();
 
@@ -2431,7 +2580,7 @@ pub async fn import_mobile_backup_container_with_checksum(
                 });
             }
 
-            let Ok(conn) = Connection::open(temp_db_path) else {
+            let Ok(conn) = open_untrusted_v1_sqlite(temp_db_path) else {
                 continue;
             };
 
@@ -2494,12 +2643,23 @@ pub async fn import_mobile_backup_container_with_checksum(
                     cli_msg_id.to_string()
                 };
 
-                let normalized = crate::sync_proto::normalize_v1_chat_content(
+                let mut normalized = crate::sync_proto::normalize_v1_chat_content(
                     msg_type_num,
                     content_opt.as_deref(),
                     bin_net_opt.as_deref(),
                     is_outgoing,
                 );
+                if cli_msg_id > 0 {
+                    let mut meta = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+                        &normalized.raw_json,
+                    )
+                    .unwrap_or_default();
+                    meta.entry("cli_msg_id".to_owned())
+                        .or_insert_with(|| serde_json::Value::String(cli_msg_id.to_string()));
+                    if let Ok(json_str) = serde_json::to_string(&meta) {
+                        normalized.raw_json = json_str;
+                    }
+                }
 
                 pending_messages.push(crate::store::StoredMessage {
                     msg_id,
@@ -2539,13 +2699,24 @@ pub async fn import_mobile_backup_container_with_checksum(
         let _ = store.hydrate_threads(&mut cached_threads, 50);
         crate::chat::save_threads_cache_for(&uin, &cached_threads);
         Ok(total_imported)
+        })
     })
     .await??;
 
+    drop(_batch_guard);
     let _ = crate::chat::clean_sync(s, &pub_key_b64).await;
     clear_sync_keys();
 
     Ok(total_imported)
+}
+
+fn open_untrusted_v1_sqlite(path: &std::path::Path) -> rusqlite::Result<rusqlite::Connection> {
+    let conn = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA query_only = ON;")?;
+    Ok(conn)
 }
 
 /// Maximum compressed size accepted for a Sync V2 batch download (`64 MiB`).
@@ -2560,13 +2731,33 @@ const SYNC_V2_DOWNLOAD_RETRY_BACKOFF: Duration = Duration::from_millis(1_000);
 static SYNC_V2_DOWNLOAD_SEM: std::sync::LazyLock<tokio::sync::Semaphore> =
     std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(2));
 
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub struct SyncV2Keys {
     pub ik_pub: String,
     pub ik_priv: String,
     pub ek_pub: String,
     pub ek_priv: String,
 }
+
+impl fmt::Debug for SyncV2Keys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SyncV2Keys")
+            .field("ik_pub", &self.ik_pub)
+            .field("ik_priv", &"[REDACTED]")
+            .field("ek_pub", &self.ek_pub)
+            .field("ek_priv", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for SyncV2Keys {
+    fn drop(&mut self) {
+        self.ik_priv.zeroize();
+        self.ek_priv.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for SyncV2Keys {}
 
 #[derive(Clone)]
 struct SyncV2KeyPairs {
@@ -2619,15 +2810,19 @@ fn load_or_create_identity_key(uin: &str) -> Result<SyncCurveKeyPair> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(raw) = std::fs::read_to_string(&path) {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+    if let Ok(mut raw) = std::fs::read_to_string(&path) {
+        let parsed = serde_json::from_str::<serde_json::Value>(&raw);
+        raw.zeroize();
+        if let Ok(v) = parsed {
             let dec = |k: &str| {
                 v.get(k)
                     .and_then(|x| x.as_str())
                     .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
             };
-            if let (Some(pubk), Some(privk)) = (dec("public_key"), dec("private_key")) {
-                if let Ok(kp) = SyncCurveKeyPair::from_raw_parts(&pubk, &privk) {
+            if let (Some(pubk), Some(mut privk)) = (dec("public_key"), dec("private_key")) {
+                let kp_res = SyncCurveKeyPair::from_raw_parts(&pubk, &privk);
+                privk.zeroize();
+                if let Ok(kp) = kp_res {
                     crate::logger::log_sync("ik: dùng identity key đã lưu");
                     return Ok(kp);
                 }
@@ -2639,7 +2834,7 @@ fn load_or_create_identity_key(uin: &str) -> Result<SyncCurveKeyPair> {
         "public_key": base64::engine::general_purpose::STANDARD.encode(kp.pub_key_33),
         "private_key": base64::engine::general_purpose::STANDARD.encode(kp.priv_key_32),
     });
-    let text = serde_json::to_string_pretty(&doc).unwrap_or_default();
+    let text = Zeroizing::new(serde_json::to_string_pretty(&doc).unwrap_or_default());
     let _ = crate::data_dir::write_private_atomic(&path, text.as_bytes());
     crate::logger::log_sync("ik: đã gen identity key mới + lưu");
     Ok(kp)
@@ -2652,13 +2847,12 @@ pub struct SyncV2Meta {
     pub sender_identity: String,
 }
 
-/// Download a Sync V2 encrypted blob from a validated Zalo host with concurrency cap (2),
-/// `60_000 ms` timeout, streaming `64 MiB` compressed cap, and up to 3 retries (`1_000 ms` backoff).
-async fn download_sync_v2_blob(s: &Session, url: &str) -> Result<Vec<u8>> {
-    let _permit = SYNC_V2_DOWNLOAD_SEM
-        .acquire()
-        .await
-        .map_err(|_| anyhow::anyhow!("sync v2 download semaphore closed"))?;
+/// Download a Sync V2 encrypted blob without acquiring `SYNC_V2_DOWNLOAD_SEM`.
+///
+/// Callers processing `batchType == 1` must acquire `SYNC_V2_DOWNLOAD_SEM` *after*
+/// awaiting the session record; `batchType == 2` metadata calls this directly so
+/// metadata delivery can never starve behind queued message batches.
+async fn download_sync_v2_blob_uncapped(s: &Session, url: &str) -> Result<Vec<u8>> {
     let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
     let sek = s.zpw_sek.clone().unwrap_or_default();
     let cookie_hdr = format!("zpw_sek={sek}; zpw_uin={uin}");
@@ -2745,7 +2939,7 @@ pub(crate) async fn import_sync_v2_meta_for_session(
     sync_id: Option<&str>,
     url: &str,
 ) -> Result<(SyncV2Meta, usize)> {
-    let bytes = download_sync_v2_blob(s, url).await?;
+    let bytes = download_sync_v2_blob_uncapped(s, url).await?;
     let (ik, default_ek) = current_v2_keypairs()?;
     let ek = sync_id
         .and_then(|sid| {
@@ -2767,6 +2961,7 @@ pub(crate) async fn import_sync_v2_meta_for_session(
     let is_conv_session = sync_id.is_some_and(is_sync_v2_conv_session);
     let noise_map = snapshot_sync_v2_noise_map();
 
+    let _batch_guard = SYNC_V2_BATCH_LOCK.lock().await;
     let (record, meta, imported, convs) = tokio::task::spawn_blocking(move || -> Result<_> {
         use base64::Engine;
         let frames = split_sync_v2_frames(&bytes)?;
@@ -2785,6 +2980,7 @@ pub(crate) async fn import_sync_v2_meta_for_session(
             last_record = Some(rec);
             last_sender_ik = sender_ik;
         }
+        drop(bytes);
         let record = last_record.ok_or_else(|| anyhow::anyhow!("metadata rỗng"))?;
         let meta = SyncV2Meta {
             session_id: base64::engine::general_purpose::STANDARD.encode(record.session_id),
@@ -2797,7 +2993,7 @@ pub(crate) async fn import_sync_v2_meta_for_session(
             let (n, decoded_convs) = decode_and_persist_sync_v2_plaintexts_blocking(
                 &uin,
                 &my_name,
-                &embedded_plaintexts,
+                embedded_plaintexts,
                 is_conv_session,
                 &noise_map,
             )?;
@@ -2807,8 +3003,9 @@ pub(crate) async fn import_sync_v2_meta_for_session(
         Ok((record, meta, imported, convs))
     })
     .await??;
+    drop(_batch_guard);
 
-    let encoded_record = record.encode_proto();
+    let encoded_record = Zeroizing::new(record.encode_proto());
     if let Some(sid) = sync_id {
         if publish_v2_session_if_current(
             &origin_uin,
@@ -2868,7 +3065,7 @@ fn current_v2_keypairs() -> Result<(SyncCurveKeyPair, SyncCurveKeyPair)> {
 
 struct CurrentV2SessionSlot {
     generation: u64,
-    record: Option<Vec<u8>>,
+    record: Option<Zeroizing<Vec<u8>>>,
 }
 
 /// Session record của metadata gần nhất (raw bytes, giữ trong bộ nhớ), kèm generation chống race với reset.
@@ -2924,11 +3121,11 @@ pub fn publish_v2_session_if_current(
             return false;
         }
     }
-    slot.record = Some(session_record.to_vec());
+    slot.record = Some(Zeroizing::new(session_record.to_vec()));
     true
 }
 
-fn current_v2_session() -> Result<Vec<u8>> {
+fn current_v2_session() -> Result<Zeroizing<Vec<u8>>> {
     CURRENT_V2_SESSION
         .lock()
         .ok()
@@ -3282,6 +3479,14 @@ pub fn committed_phone_imports_for_run(send_phone_prompt: bool) -> usize {
 
 pub fn reset_for_account_switch() {
     PHONE_SYNC_CANCEL.store(true, Ordering::SeqCst);
+    {
+        let mut ctrl = PHONE_SYNC_CONTROL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ctrl.active = None;
+        PHONE_SYNC_IS_MANUAL.store(false, Ordering::SeqCst);
+        PHONE_SYNC_RUNNING.store(false, Ordering::SeqCst);
+    }
     let _ = crate::socket::clear_pending_sync_ack_waiters();
     SyncSessionRegistry::global().reset_for_account_switch();
     set_latest_mobile_temp_key("");
@@ -3460,7 +3665,7 @@ pub fn remove_sync_v2_session(sync_id: &str) {
 fn decode_and_persist_sync_v2_plaintexts_blocking(
     uin: &str,
     my_name: &str,
-    plaintext_chunks: &[Vec<u8>],
+    plaintext_chunks: Vec<Vec<u8>>,
     is_conv_session: bool,
     noise_map: &ZNoiseIdMap,
 ) -> Result<(usize, Vec<Sync2ConversationRecord>)> {
@@ -3470,20 +3675,24 @@ fn decode_and_persist_sync_v2_plaintexts_blocking(
             continue;
         }
         let remaining = MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES.saturating_sub(parts.len());
-        let unpacked = try_decompress_sync_payload_with_limit(chunk, remaining)
+        let unpacked = try_decompress_sync_payload_owned_with_limit(chunk, remaining)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         if parts.len().saturating_add(unpacked.len()) > MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES {
             anyhow::bail!(
                 "tổng dung lượng payload sync vượt quá giới hạn ({MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES} bytes)"
             );
         }
-        parts.extend_from_slice(&unpacked);
+        if parts.is_empty() {
+            parts = unpacked;
+        } else {
+            parts.extend_from_slice(&unpacked);
+        }
     }
     if parts.is_empty() {
         return Ok((0, Vec::new()));
     }
     let decompressed =
-        try_decompress_sync_payload_with_limit(&parts, MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES)
+        try_decompress_sync_payload_owned_with_limit(parts, MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     if is_conv_session {
@@ -3498,9 +3707,14 @@ fn decode_and_persist_sync_v2_plaintexts_blocking(
             decompressed.len()
         )
     })?;
+    drop(decompressed);
 
+    chat::with_account_storage_lock(|| -> Result<(usize, Vec<Sync2ConversationRecord>)> {
     let db_path = store::db_path_for_account(uin);
     let mut store = MessageStore::open(&db_path)?;
+    if crate::account_manager::is_safe_uin(uin) {
+        store.ensure_storage_owner(uin)?;
+    }
     let mut cached_threads = chat::load_threads_cache_for(uin);
     let mut stored_threads: Vec<StoredThread> = Vec::new();
     let mut all_messages: Vec<StoredMessage> = Vec::new();
@@ -3534,7 +3748,10 @@ fn decode_and_persist_sync_v2_plaintexts_blocking(
         let peer_thread_name = cached_threads
             .iter()
             .find(|t| t.id == thread_id && !t.is_group)
-            .map(|t| t.name.clone())
+            .map(|t| t.name.trim().to_owned())
+            .filter(|name| {
+                !name.is_empty() && !chat::is_placeholder_thread_name(name, &thread_id)
+            })
             .unwrap_or_default();
 
         let mut decoded_batch: Vec<(StoredMessage, u64)> = Vec::with_capacity(part.messages.len());
@@ -3584,6 +3801,7 @@ fn decode_and_persist_sync_v2_plaintexts_blocking(
             part.messages.len()
         ));
     }
+    drop(msg_chunk);
 
     let imported = if all_messages.is_empty() && stored_threads.is_empty() {
         0
@@ -3593,6 +3811,7 @@ fn decode_and_persist_sync_v2_plaintexts_blocking(
     let _ = store.hydrate_threads(&mut cached_threads, 50);
     chat::save_threads_cache_for(uin, &cached_threads);
     Ok((imported, Vec::new()))
+    })
 }
 
 /// Download, decrypt, decompress, normalize, and persist a Sync V2 message batch (`batchType == 1`).
@@ -3624,7 +3843,11 @@ pub(crate) async fn import_sync_v2_messages_inner(
         Sync2SessionRecord::decode_proto(&current_v2_session()?)?
     };
 
-    let bytes = download_sync_v2_blob(s, url).await?;
+    let _dl_permit = SYNC_V2_DOWNLOAD_SEM
+        .acquire()
+        .await
+        .map_err(|_| anyhow::anyhow!("sync v2 download semaphore closed"))?;
+    let bytes = download_sync_v2_blob_uncapped(s, url).await?;
     let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
     let origin_uin = uin.clone();
     let origin_epoch = crate::account_manager::account_epoch();
@@ -3637,6 +3860,7 @@ pub(crate) async fn import_sync_v2_messages_inner(
     let is_conv_session = sync_id.is_some_and(is_sync_v2_conv_session);
     let noise_map = snapshot_sync_v2_noise_map();
 
+    let _batch_guard = SYNC_V2_BATCH_LOCK.lock().await;
     let (imported, convs) = tokio::task::spawn_blocking(move || -> Result<_> {
         let frames = split_sync_v2_frames(&bytes)?;
         if frames.is_empty() {
@@ -3650,15 +3874,18 @@ pub(crate) async fn import_sync_v2_messages_inner(
             }
             plaintexts.push(plaintext);
         }
+        drop(bytes);
         decode_and_persist_sync_v2_plaintexts_blocking(
             &uin,
             &my_name,
-            &plaintexts,
+            plaintexts,
             is_conv_session,
             &noise_map,
         )
     })
     .await??;
+    drop(_batch_guard);
+    drop(_dl_permit);
 
     if let Some(sid) = sync_id {
         if !convs.is_empty() {

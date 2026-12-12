@@ -423,3 +423,95 @@ fn split_sync_v2_frames_parses_gv056_and_rejects_malformed_lengths() {
     overlong.extend_from_slice(b"short");
     assert!(split_sync_v2_frames(&overlong).is_err());
 }
+
+fn xeddsa_test_sign(signer: &SyncCurveKeyPair, message: &[u8]) -> [u8; 64] {
+    use curve25519_dalek::{edwards::EdwardsPoint, montgomery::MontgomeryPoint, scalar::Scalar};
+    use sha2::{Digest as _, Sha512};
+
+    let mut priv_scalar = Scalar::from_bytes_mod_order(signer.priv_key_32);
+    let mut a_point = EdwardsPoint::mul_base(&priv_scalar);
+    if (a_point.compress().to_bytes()[31] >> 7) & 1 != 0 {
+        priv_scalar = -priv_scalar;
+        a_point = -a_point;
+    }
+    let pub_u: [u8; 32] = signer.pub_key_33[1..33].try_into().expect("32-byte u");
+    assert_eq!(MontgomeryPoint(pub_u).to_edwards(0).unwrap(), a_point);
+    let a_bytes = a_point.compress().to_bytes();
+
+    let r_scalar = Scalar::from(123_456_789_u64);
+    let r_bytes = EdwardsPoint::mul_base(&r_scalar).compress().to_bytes();
+
+    let mut h_hasher = Sha512::new();
+    h_hasher.update(r_bytes);
+    h_hasher.update(a_bytes);
+    h_hasher.update(message);
+    let h_digest: [u8; 64] = h_hasher.finalize().into();
+    let h_scalar = Scalar::from_bytes_mod_order_wide(&h_digest);
+    let s_scalar = r_scalar + h_scalar * priv_scalar;
+
+    let mut sig = [0_u8; 64];
+    sig[0..32].copy_from_slice(&r_bytes);
+    sig[32..64].copy_from_slice(&s_scalar.to_bytes());
+    sig[63] &= 0x7f;
+    sig
+}
+
+#[test]
+fn rejects_small_order_keys_and_low_order_dh_in_agreement_xeddsa_and_metadata() {
+    use zalo_rust::sync_v2_crypto::compute_session_id;
+
+    let sk = [0x42_u8; 32];
+    let mut low_zero = [0_u8; 33];
+    low_zero[0] = 0x05;
+    let mut low_one = [0_u8; 33];
+    low_one[0] = 0x05;
+    low_one[1] = 0x01;
+
+    let err_zero = calculate_agreement(&sk, &low_zero).expect_err("all-zero Montgomery pubkey must fail");
+    assert!(err_zero.to_string().contains("low-order"));
+    let err_one = calculate_agreement(&sk, &low_one).expect_err("order-4 Montgomery point 1 must fail");
+    assert!(err_one.to_string().contains("low-order"));
+
+    let msg = b"test_xeddsa_small_order_msg";
+    let valid_sender = SyncCurveKeyPair::from_private_bytes([0x33_u8; 32]);
+    let valid_sig = xeddsa_test_sign(&valid_sender, msg);
+    curve25519_verify(&valid_sender.pub_key_33, msg, &valid_sig)
+        .expect("control XEdDSA signature must verify");
+
+    let a_small_err = curve25519_verify(&low_zero, msg, &valid_sig)
+        .expect_err("small-order XEdDSA pubkey must be rejected");
+    assert!(a_small_err.to_string().contains("small-order"));
+
+    let mut small_r_sig = valid_sig;
+    small_r_sig[0..32].copy_from_slice(&[
+        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0,
+    ]);
+    let r_small_err = curve25519_verify(&valid_sender.pub_key_33, msg, &small_r_sig)
+        .expect_err("small-order R point in XEdDSA signature must be rejected");
+    assert!(r_small_err.to_string().contains("small-order"));
+
+    let (_, receiver_ik, receiver_ek) = gv055_keypairs();
+    let mut fields = decode_metadata_fields(&decode_hex(GV055_METADATA_CT_HEX));
+    fields.identity_key = valid_sender.pub_key_33.to_vec();
+    fields.session_id = compute_session_id(
+        &fields.identity_key,
+        &receiver_ik.pub_key_33,
+        &receiver_ek.pub_key_33,
+    )
+    .expect("session id")
+    .to_vec();
+    fields.ssk[33..65].fill(0);
+    let mut signed_msg = Vec::with_capacity(2 + 8 + fields.ssk.len());
+    signed_msg.extend_from_slice(&[0x06, 0x03]);
+    signed_msg.extend_from_slice(&fields.session_aad.to_le_bytes());
+    signed_msg.extend_from_slice(&fields.ssk);
+    fields.signature = xeddsa_test_sign(&valid_sender, &signed_msg).to_vec();
+    let crafted_low_ephem = encode_metadata_fields(&fields);
+    let meta_err = decrypt_metadata_cipher_with_sender(&crafted_low_ephem, &receiver_ik, &receiver_ek)
+        .expect_err("MetadataProto with low-order ephemeral pubkey must be rejected");
+    assert!(
+        meta_err.to_string().contains("low-order"),
+        "expected low-order rejection after XEdDSA check, got: {meta_err}"
+    );
+}

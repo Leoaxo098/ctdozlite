@@ -45,6 +45,13 @@ use super::{DecryptedMeta, DecryptedMsg, WASM_DATA_SUBDIR};
 
 static COMPILED_MODULE: Mutex<Option<([u8; 32], Module)>> = Mutex::new(None);
 
+/// Drop the cached Cranelift-compiled WASM module to free JIT memory once Sync V2 is idle.
+pub(super) fn release_compiled_cache() {
+    if let Ok(mut guard) = COMPILED_MODULE.try_lock() {
+        *guard = None;
+    }
+}
+
 // WASM location (same order as scripts/sync_v2_helper.js findWasm)
 
 /// Locate `libzproto_wasm_bg.*.wasm` without bundling it in the repo.
@@ -1176,12 +1183,24 @@ impl ZprotoHost {
 #[cfg(feature = "wasm-zproto")]
 pub use wasm_impl::{ZprotoHost, find_wasm_path};
 
+/// Drop the cached Cranelift-compiled WASM module to free JIT memory once Sync V2 is idle.
+pub fn release_compiled_cache() {
+    #[cfg(feature = "wasm-zproto")]
+    wasm_impl::release_compiled_cache();
+}
+
 
 pub struct DecryptedMeta {
     pub session_id: String,
     pub plaintext: Vec<u8>,
     pub sender_identity: String,
     pub session_record: Vec<u8>,
+}
+
+impl Drop for DecryptedMeta {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.session_record);
+    }
 }
 
 impl std::fmt::Debug for DecryptedMeta {

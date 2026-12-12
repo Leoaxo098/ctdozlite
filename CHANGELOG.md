@@ -5,6 +5,26 @@ Xem thêm quy ước tại [ADR 0003 — Chính sách Changelog & Release Notes]
 
 ## [Unreleased]
 
+## [0.1.7-beta] - 2026-12-11
+
+> **Bản thử nghiệm (Pre-release / Beta):** Phát hành cho người dùng muốn trải nghiệm sớm các tối ưu RAM, bảo mật và trình xem trước tài liệu mới. Bản này **không tự động nhắc cập nhật** cho người dùng bản ổn định (`0.1.6`).
+
+### Bảo mật
+
+- Mã hoá lưu trữ phiên đăng nhập cục bộ bằng `session_vault` (DPAPI trên Windows, khóa theo máy/người dùng trên macOS/Linux) thay vì lưu JSON thuần dễ bị đánh cắp.
+
+### Tối ưu RAM, CPU & Ổ cứng
+
+- Giảm RAM hoạt động xuống **< 150 MB** (thực tế ~97 MB Working Set) nhờ nén trang xem trước bằng PNG trong `BoundedCache`, chỉ nạp texture GPU khi mở modal và xả ngay khi đóng, siết ngân sách `texture_lru` (`24 MB` active / `4 MB` tray), xả module JIT `wasmtime` khi nhàn rỗi, siết `PRAGMA cache_size = -2000`, tự động dọn ổ đĩa `cache/` giới hạn `64 MB` theo LRU và gọi OS working-set trim (`SetProcessWorkingSetSize` / `malloc_trim`).
+- Nén nội dung lạnh bằng Zstd level 9 kèm từ điển giao thức Zalo (`src/mem_compact.rs`).
+
+### Tính năng mới & Giao diện
+
+- **Trình xem trước tệp đa định dạng thuần Rust ngay trong app** (40+ định dạng): rasterize PDF trực tiếp bằng `hayro` (không cần PowerShell/WinRT), SVG/SVGZ bằng `resvg`, slide/Word trực quan (LibreOffice → `hayro` + fallback thumbnail OOXML), xem cây thư mục tệp nén (`.zip`, `.tar`, `.tgz`, `.tzst`, `.gz`, `.zst`), xem mã nguồn/JSON/YAML/log có đánh số dòng & tô màu cú pháp.
+- Sửa bố cục thẻ cuộc gọi (`Đã hủy cuộc gọi` không còn bị cắt mép phải), sửa viền nhãn `Bạn bè` trên header chat, chuyển Toast thông báo lên góc trên-phải kèm nút đóng `✕` và màu trạng thái ngữ nghĩa (không còn đè nút Gửi), sửa đồng bộ tên ứng dụng `Đăng nhập ctdozlite`, và khắc phục hàng loạt lỗi giao diện/UX khác.
+- Tích hợp đồng bộ tắt thông báo hai chiều theo chuẩn Zalo PC ([PR #269](https://github.com/ctdoteam1110/ctdozlite/pull/269)) và lưu toàn bộ tải về đúng thư mục `download_dir` đã cấu hình ([PR #275](https://github.com/ctdoteam1110/ctdozlite/pull/275)).
+- Dọn gọn kho mã nguồn (gỡ `web-bundle/`, `design-system/`, gom `re-notes/` vào `docs/re-notes/`).
+
 ## [0.1.6] - 2026-12-08
 
 ### Tính năng mới

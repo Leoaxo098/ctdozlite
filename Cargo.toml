@@ -1,6 +1,6 @@
 [package]
 name = "ctdozlite"
-version = "0.1.6"
+version = "0.1.7-beta"
 edition = "2021"
 authors = ["TIPC1110 <tienichpc1110@gmail.com>", "Đỗ Thành (thanhdo1110) <https://github.com/thanhdo1110>"]
 description = "Lightweight, high-performance native Zalo PC client written in Rust (zero Node.js, zero Electron)"
@@ -28,7 +28,7 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 aes-gcm = "0.10"
 chacha20 = "0.9"
 chacha20poly1305 = "0.10"
-curve25519-dalek = { version = "4", default-features = false, features = ["alloc"] }
+curve25519-dalek = { version = "4", default-features = false, features = ["alloc", "zeroize"] }
 hkdf = "0.12"
 subtle = "2.6"
 flate2 = "1"
@@ -58,6 +58,8 @@ rhai = "1"
 tar = "0.4"
 zeroize = "1"
 jxl-oxide = { version = "0.12.6", default-features = false }
+hayro = "0.10.0"
+resvg = { version = "0.51.0", default-features = false, features = ["svgz", "raster-images"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # StatusNotifierItem tray icon (GNOME AppIndicator extension, KDE, XFCE); pure-Rust D-Bus via zbus.
@@ -151,14 +153,14 @@ strip = "none"
 [profile.preprod]
 inherits = "release"
 opt-level = 1
-codegen-units = 256
+codegen-units = 16
 incremental = true
 lto = false
 debug = 0
 
 [profile.dev]
 debug = 0
-codegen-units = 256
+codegen-units = 16
 
 [profile.dev.package."*"]
 opt-level = 2

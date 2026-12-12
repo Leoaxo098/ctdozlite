@@ -249,11 +249,17 @@ pub fn strip_curve_type_prefix(key: &[u8]) -> Result<[u8; 32]> {
 /// # Errors
 /// Returns an error if the private key is not 32 bytes or the public key format is invalid.
 pub fn calculate_agreement(priv_key: &[u8], pub_key: &[u8]) -> Result<[u8; 32]> {
-    let sk: [u8; 32] = priv_key
-        .try_into()
-        .map_err(|_| anyhow!("invalid Curve25519 private key length: {}", priv_key.len()))?;
+    let sk: Zeroizing<[u8; 32]> = Zeroizing::new(
+        priv_key
+            .try_into()
+            .map_err(|_| anyhow!("invalid Curve25519 private key length: {}", priv_key.len()))?,
+    );
     let pk = strip_curve_type_prefix(pub_key)?;
-    Ok(MontgomeryPoint(pk).mul_clamped(sk).to_bytes())
+    let shared = MontgomeryPoint(pk).mul_clamped(*sk).to_bytes();
+    if bool::from(shared.ct_eq(&[0_u8; 32])) {
+        bail!("invalid Curve25519 agreement: low-order public key produced all-zero shared secret");
+    }
+    Ok(shared)
 }
 
 /// Computes the 32-byte `session_id = SHA256(sender_ik_32 || receiver_ik_32 || receiver_ek_32)`.
@@ -291,6 +297,9 @@ pub fn curve25519_verify(public_key: &[u8], message: &[u8], signature: &[u8]) ->
     let Some(a_point) = MontgomeryPoint(pub_u).to_edwards(sign_bit) else {
         bail!("invalid XEdDSA signature: Montgomery-to-Edwards conversion failed");
     };
+    if a_point.is_small_order() {
+        bail!("invalid XEdDSA public key: small-order point");
+    }
     let a_bytes = a_point.compress().to_bytes();
 
     let mut r_bytes = [0_u8; 32];
@@ -298,6 +307,9 @@ pub fn curve25519_verify(public_key: &[u8], message: &[u8], signature: &[u8]) ->
     let Some(r_point) = CompressedEdwardsY(r_bytes).decompress() else {
         bail!("invalid XEdDSA signature: R point decompression failed");
     };
+    if r_point.is_small_order() {
+        bail!("invalid XEdDSA signature: small-order R point");
+    }
 
     let mut s_bytes = [0_u8; 32];
     s_bytes.copy_from_slice(&signature[32..64]);
@@ -478,6 +490,10 @@ pub fn decrypt_metadata_cipher_with_sender(
             .to_bytes(),
     );
     let dh3 = Zeroizing::new(ephem_mont.mul_clamped(receiver_ek.priv_key_32).to_bytes());
+    let zero_dh = [0_u8; 32];
+    if bool::from(dh1.ct_eq(&zero_dh) | dh2.ct_eq(&zero_dh) | dh3.ct_eq(&zero_dh)) {
+        bail!("invalid MetadataProto: low-order sender or ephemeral public key");
+    }
 
     let mut ikm_hasher = Sha256::new();
     ikm_hasher.update(*dh1);

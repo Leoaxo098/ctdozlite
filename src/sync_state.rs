@@ -696,14 +696,20 @@ impl SyncV2SessionState {
         self.mark_wakeup_sent_at(Instant::now());
     }
 
-    /// Stores the decrypted [`Sync2SessionRecord`] and wakes all awaiting `batchType == 1` tasks.
-    pub fn set_session_record(&mut self, record: Sync2SessionRecord) {
+    /// Stores the decrypted [`Sync2SessionRecord`], refreshes activity at `now`, and wakes awaiting `batchType == 1` tasks.
+    pub fn set_session_record_at(&mut self, record: Sync2SessionRecord, now: Instant) {
         if self.step.already_released() {
             return;
         }
+        self.last_activity_at = Some(now);
         self.session_record = Some(record.clone());
         self.session_record_tx
             .send_replace(SessionRecordWaitState::Ready(record));
+    }
+
+    /// Stores the decrypted [`Sync2SessionRecord`] and wakes all awaiting `batchType == 1` tasks.
+    pub fn set_session_record(&mut self, record: Sync2SessionRecord) {
+        self.set_session_record_at(record, Instant::now());
     }
 
     /// Records a session-record failure and transitions the session to `Failed(reason)`.
@@ -743,10 +749,16 @@ impl SyncV2SessionState {
         self.broadcast_snapshot();
     }
 
-    /// Increments the imported message counter and broadcasts an updated snapshot.
-    pub fn record_imported_messages(&mut self, added: usize) {
+    /// Increments the imported message counter, refreshes activity at `now`, and broadcasts an updated snapshot.
+    pub fn record_imported_messages_at(&mut self, added: usize, now: Instant) {
+        self.last_activity_at = Some(now);
         self.imported_messages = self.imported_messages.saturating_add(added);
         self.broadcast_snapshot();
+    }
+
+    /// Increments the imported message counter and broadcasts an updated snapshot.
+    pub fn record_imported_messages(&mut self, added: usize) {
+        self.record_imported_messages_at(added, Instant::now());
     }
 
     /// Transitions the session to `FallbackV1` with an optional diagnostic reason.

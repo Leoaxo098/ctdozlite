@@ -1208,8 +1208,9 @@ impl Session {
             expired_at: self.expired_at,
             proxy_url: self.proxy_url.clone(),
         };
-        let text = serde_json::to_string_pretty(&saved)?;
-        crate::data_dir::write_private_atomic(std::path::Path::new(path), text.as_bytes())?;
+        let plain = zeroize::Zeroizing::new(serde_json::to_vec(&saved)?);
+        let sealed = crate::session_vault::seal_session_json(&plain)?;
+        crate::data_dir::write_private_atomic(std::path::Path::new(path), &sealed)?;
         Ok(())
     }
 
@@ -1235,9 +1236,15 @@ impl Session {
     /// Load a previously saved session from disk and restore cookies, keys, and endpoints.
     pub fn load_from_file(&mut self, path: &str) -> Result<()> {
         use base64::Engine;
-        let text = std::fs::read_to_string(path)?;
-        let saved: SavedSession = serde_json::from_str(&text)?;
-
+        let raw = std::fs::read_to_string(path)?;
+        let opened = crate::session_vault::open_session_json(&raw)?;
+        let saved: SavedSession = serde_json::from_str(opened.plaintext.as_str())?;
+        if opened.was_legacy_plaintext {
+            if let Ok(sealed) = crate::session_vault::seal_session_json(opened.plaintext.as_bytes())
+            {
+                let _ = crate::data_dir::write_private_atomic(std::path::Path::new(path), &sealed);
+            }
+        }
         if self.proxy_url.is_none() {
             if let Some(ref p) = saved.proxy_url {
                 let _ = self.set_proxy(Some(p));
@@ -1778,6 +1785,61 @@ impl Session {
                 v
             }
         }
+    }
+
+    /// Bail if the session has not completed login yet.
+    pub fn ensure_logged_in(&self) -> Result<()> {
+        if self.login.is_none() {
+            bail!("chưa đăng nhập");
+        }
+        Ok(())
+    }
+
+    /// Convert a non-zero `error_code` payload into [`SessionError`].
+    pub fn check_api_error(resp: Value) -> Result<Value> {
+        if let Some(code) = resp.get("error_code").and_then(Value::as_i64) {
+            if code != 0 {
+                let msg = resp
+                    .get("error_message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                return Err(SessionError::new(code, msg).into());
+            }
+        }
+        Ok(resp)
+    }
+
+    /// Decrypt an encrypted response envelope using the current session key.
+    pub async fn decrypt_session(&self, resp: Value) -> Value {
+        self.maybe_decrypt(resp, self.session_key_bytes()).await
+    }
+
+    /// Encode `body` with the session cipher, `POST` form `params=...` to `url`, and decrypt.
+    pub async fn post_encoded(&self, url: &str, body: &Value) -> Result<Value> {
+        self.ensure_logged_in()?;
+        let params = self.encoded_params(body)?;
+        let resp = self.post_form(url, format!("params={params}")).await?;
+        Ok(self.decrypt_session(resp).await)
+    }
+
+    /// Same as [`Self::post_encoded`] and fails on any non-zero `error_code`.
+    pub async fn post_encoded_checked(&self, url: &str, body: &Value) -> Result<Value> {
+        Self::check_api_error(self.post_encoded(url, body).await?)
+    }
+
+    /// Encode `body`, append `common_params()` + `params=...` to `base_url`, `GET`, and decrypt.
+    pub async fn get_encoded(&self, base_url: &str, body: &Value) -> Result<Value> {
+        self.ensure_logged_in()?;
+        let params = self.encoded_params(body)?;
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let url = format!("{base_url}{sep}{}&params={params}", self.common_params());
+        let resp = self.get(&url).await?;
+        Ok(self.decrypt_session(resp).await)
+    }
+
+    /// Same as [`Self::get_encoded`] and fails on any non-zero `error_code`.
+    pub async fn get_encoded_checked(&self, base_url: &str, body: &Value) -> Result<Value> {
+        Self::check_api_error(self.get_encoded(base_url, body).await?)
     }
 }
 

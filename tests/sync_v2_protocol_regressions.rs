@@ -27,9 +27,11 @@ use zalo_rust::sync_proto::{
     backfill_sync2_partition_quotes, decode_sync2_conversation_chunk, decode_sync2_message_chunk,
     map_sync2_msg_type, normalize_mention_uid, normalize_sync2_conv_id,
     normalize_sync2_conversation, normalize_sync2_message, parse_partition_conv_id,
-    sync2_message_to_stored_message, try_decompress_sync_payload_with_limit, ConvType, Sync2Attach,
-    Sync2ConversationRecord, Sync2Mention, Sync2MessageRecord, Sync2MetaData, Sync2MsgType,
-    Sync2Quote, ZNoiseIdMap, MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES,
+    sync2_message_to_stored_message, try_decompress_sync_payload_owned_with_limit,
+    try_decompress_sync_payload_with_limit, ConvType, Sync2Attach, Sync2ConversationRecord,
+    Sync2Mention, Sync2MessageRecord, Sync2MetaData, Sync2MsgType, Sync2Quote, ZNoiseIdMap,
+    MAX_ATTACHS_PER_MESSAGE, MAX_CONVERSATIONS_PER_CHUNK, MAX_MENTIONS_PER_MESSAGE,
+    MAX_MESSAGES_PER_CHUNK, MAX_PARTITIONS_PER_CHUNK, MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES,
 };
 use zalo_rust::sync_state::{
     compute_resumed_batch_wait_ms, BatchWaitKind, BatchWaitTimer, SyncFailureReason,
@@ -37,7 +39,9 @@ use zalo_rust::sync_state::{
     BATCH_TYPE_MESSAGE, BATCH_TYPE_METADATA_EMBEDDED, SYNC_BATCH_TIMEOUT_MS,
     SYNC_IDLE_RESUME_FLOOR_MS, SYNC_V2_FALLBACK_ERR_1034, SYNC_V2_FALLBACK_ERR_211,
 };
-use zalo_rust::sync_v2_crypto::{split_sync_v2_frames, SyncCurveKeyPair};
+use zalo_rust::sync_v2_crypto::{
+    split_sync_v2_frames, Sync2SessionRecord, SyncCurveKeyPair,
+};
 
 const GV056_MSG_GL_FRAME_HEX: &str = "5400000028b52ffd04583d0200c4030801124a0a0c67726f75705f393030303031123a0a063110e9ef94d6b8321801200128e8320c353530313a1058696e206368616f2053796e63205632030038d25cee6f5b9a86a13811";
 const GV056_CONV_CHUNK_ZSTD_HEX: &str = "28b52ffd04589101000801122e0a0c67726f75705f3930303030311002180120e8ef94d6b8322a0c35353030303030303030303130e9ef94d6b8323c37f1ed";
@@ -1319,7 +1323,7 @@ fn v1_user_confirm_rejection_stays_none_while_v2_transfer_status_is_always_some(
 }
 
 #[test]
-fn sync_v2_session_state_routes_empty_sync_id_rejection_and_ignores_mismatch() {
+fn sync_v2_session_state_ignores_mismatch_sync_id_rejection() {
     use zalo_rust::chat::SyncControlEventV2;
 
     let t0 = Instant::now();
@@ -1336,6 +1340,19 @@ fn sync_v2_session_state_routes_empty_sync_id_rejection_and_ignores_mismatch() {
         t0 + Duration::from_millis(20),
     ));
     assert_eq!(state.step(), &SyncSessionStep::Requested);
+}
+
+#[test]
+fn sync_v2_session_state_routes_empty_sync_id_rejection() {
+    use zalo_rust::chat::SyncControlEventV2;
+
+    let t0 = Instant::now();
+    let mut state = SyncV2SessionState::new(
+        "sync-active-v2".to_string(),
+        SyncCurveKeyPair::from_private_bytes([0x90_u8; 32]),
+        SyncSessionOptions::default(),
+    );
+    state.mark_requested_at(t0);
     assert!(state.apply_control_event_at(
         &SyncControlEventV2::UserRejected {
             sync_id: Some(String::new()),
@@ -1343,4 +1360,124 @@ fn sync_v2_session_state_routes_empty_sync_id_rejection_and_ignores_mismatch() {
         t0 + Duration::from_millis(40),
     ));
     assert_eq!(state.step(), &SyncSessionStep::Rejected);
+}
+
+#[test]
+fn sync2_protobuf_decoders_enforce_element_caps_and_owned_decompress() {
+    fn write_proto_varint(dst: &mut Vec<u8>, mut v: usize) {
+        while v >= 0x80 {
+            dst.push(((v as u8) & 0x7f) | 0x80);
+            v >>= 7;
+        }
+        dst.push(v as u8);
+    }
+
+    fn wrap_len_field(field: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(1 + 5 + payload.len());
+        out.push((field << 3) | 2);
+        write_proto_varint(&mut out, payload.len());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    let over_convs = [0x12_u8, 0x00].repeat(MAX_CONVERSATIONS_PER_CHUNK + 1);
+    let conv_err = decode_sync2_conversation_chunk(&over_convs)
+        .expect_err("conversations above MAX_CONVERSATIONS_PER_CHUNK must fail");
+    assert!(conv_err.contains("MAX_CONVERSATIONS_PER_CHUNK"));
+
+    let over_parts = [0x12_u8, 0x00].repeat(MAX_PARTITIONS_PER_CHUNK + 1);
+    let part_err = decode_sync2_message_chunk(&over_parts)
+        .expect_err("partitions above MAX_PARTITIONS_PER_CHUNK must fail");
+    assert!(part_err.contains("MAX_PARTITIONS_PER_CHUNK"));
+
+    let many_msgs = [0x12_u8, 0x00].repeat(MAX_MESSAGES_PER_CHUNK + 1);
+    let over_msgs_chunk = wrap_len_field(2, &many_msgs);
+    let msg_err = decode_sync2_message_chunk(&over_msgs_chunk)
+        .expect_err("messages above MAX_MESSAGES_PER_CHUNK must fail");
+    assert!(msg_err.contains("MAX_MESSAGES_PER_CHUNK"));
+
+    let many_att = [0x0a_u8, 0x00].repeat(MAX_ATTACHS_PER_MESSAGE + 1);
+    let over_att_msg = wrap_len_field(8, &many_att);
+    let over_att_part = wrap_len_field(2, &over_att_msg);
+    let over_att_chunk = wrap_len_field(2, &over_att_part);
+    let att_err = decode_sync2_message_chunk(&over_att_chunk)
+        .expect_err("attachments above MAX_ATTACHS_PER_MESSAGE must fail");
+    assert!(att_err.contains("MAX_ATTACHS_PER_MESSAGE"));
+
+    let many_mentions = [0x12_u8, 0x00].repeat(MAX_MENTIONS_PER_MESSAGE + 1);
+    let over_men_msg = wrap_len_field(8, &many_mentions);
+    let over_men_part = wrap_len_field(2, &over_men_msg);
+    let over_men_chunk = wrap_len_field(2, &over_men_part);
+    let men_err = decode_sync2_message_chunk(&over_men_chunk)
+        .expect_err("mentions above MAX_MENTIONS_PER_MESSAGE must fail");
+    assert!(men_err.contains("MAX_MENTIONS_PER_MESSAGE"));
+
+    let raw = b"plain_sync_payload".to_vec();
+    let ok = try_decompress_sync_payload_owned_with_limit(raw.clone(), raw.len())
+        .expect("owned decompress passthrough within limit");
+    assert_eq!(ok, raw);
+    assert!(try_decompress_sync_payload_owned_with_limit(raw.clone(), raw.len() - 1).is_err());
+
+    let compressed = zstd::bulk::compress(&raw, 0).expect("zstd compress");
+    let z_ok = try_decompress_sync_payload_owned_with_limit(compressed.clone(), raw.len())
+        .expect("owned zstd decompress within limit");
+    assert_eq!(z_ok, raw);
+    assert!(try_decompress_sync_payload_owned_with_limit(compressed, raw.len() - 1).is_err());
+}
+
+#[test]
+fn sync_v2_session_state_refreshes_last_activity_at_on_session_record_and_imported_messages() {
+    use zalo_rust::chat::SyncControlEventV2;
+
+    let t0 = Instant::now();
+    let mut s1 = SyncV2SessionState::new(
+        "sync-refresh-1".to_string(),
+        SyncCurveKeyPair::from_private_bytes([0x91_u8; 32]),
+        SyncSessionOptions::default(),
+    );
+    s1.mark_requested_at(t0);
+    assert!(s1.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Batch {
+            url: "https://files-wpa.chat.zalo.me/meta".to_string(),
+            sync_id: "sync-refresh-1".to_string(),
+            batch_type: BATCH_TYPE_METADATA_EMBEDDED,
+            idx: Some(0),
+            is_last: false,
+        },
+        t0 + Duration::from_secs(1),
+    ));
+    s1.set_session_record_at(
+        Sync2SessionRecord {
+            session_id: [1_u8; 32],
+            session_key: [2_u8; 32],
+            session_aad: 7,
+        },
+        t0 + Duration::from_secs(5),
+    );
+    assert_eq!(s1.check_timeout_at(t0 + Duration::from_millis(10_999)), None);
+    assert_eq!(s1.step(), &SyncSessionStep::ReceivingBackup);
+    assert_eq!(s1.check_timeout_at(t0 + Duration::from_secs(11)), None);
+    assert_eq!(s1.step(), &SyncSessionStep::Fulfilled);
+
+    let mut s2 = SyncV2SessionState::new(
+        "sync-refresh-2".to_string(),
+        SyncCurveKeyPair::from_private_bytes([0x92_u8; 32]),
+        SyncSessionOptions::default(),
+    );
+    s2.mark_requested_at(t0);
+    assert!(s2.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Batch {
+            url: "https://files-wpa.chat.zalo.me/b2".to_string(),
+            sync_id: "sync-refresh-2".to_string(),
+            batch_type: BATCH_TYPE_MESSAGE,
+            idx: Some(2),
+            is_last: true,
+        },
+        t0 + Duration::from_secs(1),
+    ));
+    s2.record_imported_messages_at(5, t0 + Duration::from_secs(3));
+    assert_eq!(s2.check_timeout_at(t0 + Duration::from_millis(5_999)), None);
+    assert_eq!(s2.step(), &SyncSessionStep::ReceivingBackup);
+    assert_eq!(s2.check_timeout_at(t0 + Duration::from_secs(6)), None);
+    assert_eq!(s2.step(), &SyncSessionStep::Fulfilled);
 }
