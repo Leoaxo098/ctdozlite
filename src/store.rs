@@ -249,12 +249,14 @@ fn is_canonical_server_msg_id(id: &str) -> bool {
         && !is_epoch_ms_client_id(id)
 }
 
-/// Returns `true` when two non-backup messages can safely match by content + 5s window.
+/// Returns `true` when two messages can safely match by content + 5s window during hydration.
 fn can_hydrate_match_by_content(existing: &ChatMessage, cm: &ChatMessage) -> bool {
-    if existing.is_restored()
-        || cm.is_restored()
-        || existing.backup_media_ref.is_some()
-        || cm.backup_media_ref.is_some()
+    let both_have_id = !existing.id.is_empty() && !cm.id.is_empty();
+    if both_have_id
+        && (existing.is_restored()
+            || cm.is_restored()
+            || existing.backup_media_ref.is_some()
+            || cm.backup_media_ref.is_some())
     {
         return false;
     }
