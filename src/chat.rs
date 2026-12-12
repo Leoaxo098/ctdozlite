@@ -1016,6 +1016,8 @@ pub struct SidebarPresentation {
     pub contact_name: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_oa: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_friend: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1789,6 +1791,9 @@ pub fn merge_thread_into(
     if target.presentation.is_oa != Some(true) && incoming.presentation.is_oa.is_some() {
         target.presentation.is_oa = incoming.presentation.is_oa;
     }
+    if incoming.presentation.is_friend.is_some() {
+        target.presentation.is_friend = incoming.presentation.is_friend;
+    }
     target.unread.merge_metadata(&incoming.unread);
     if let Some(ref point) = incoming.unread.last_seen_id {
         target.unread.advance_seen(point);
@@ -1852,6 +1857,35 @@ pub fn merge_thread_into(
                     {
                         existing_msg.text = msg.text;
                     }
+                } else if existing_msg.link_url.is_none()
+                    && msg.link_url.is_none()
+                    && existing_msg.link_thumb.is_none()
+                    && msg.link_thumb.is_some()
+                {
+                    existing_msg.link_thumb = msg.link_thumb;
+                    if existing_msg.link_title.is_none() {
+                        existing_msg.link_title = msg.link_title;
+                    }
+                    if existing_msg.link_desc.is_none() {
+                        existing_msg.link_desc = msg.link_desc;
+                    }
+                    if existing_msg.link_src.is_none() {
+                        existing_msg.link_src = msg.link_src;
+                    }
+                }
+                let cur_oa_richness = existing_msg
+                    .oa_card
+                    .as_ref()
+                    .map_or(0, OaRichCard::richness);
+                if msg
+                    .oa_card
+                    .as_ref()
+                    .is_some_and(|c| c.richness() > cur_oa_richness)
+                {
+                    existing_msg.oa_card = msg.oa_card;
+                }
+                if existing_msg.media_size.is_none() && msg.media_size.is_some() {
+                    existing_msg.media_size = msg.media_size;
                 }
                 if existing_msg.kind == crate::message_model::MessageKind::Text
                     && msg.kind != crate::message_model::MessageKind::Text
@@ -2007,18 +2041,69 @@ fn active_uin_resolved() -> Option<String> {
     active_uin_from_session().filter(|u| crate::account_manager::is_safe_uin(u))
 }
 
+static ACCOUNT_STORAGE_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+std::thread_local! {
+    static ACCOUNT_STORAGE_LOCK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct AccountStorageLockGuard {
+    _mutex_guard: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+impl Drop for AccountStorageLockGuard {
+    fn drop(&mut self) {
+        ACCOUNT_STORAGE_LOCK_DEPTH.with(|depth| {
+            depth.set(depth.get().saturating_sub(1));
+        });
+    }
+}
+
+/// Serialize SQLite and per-account thread summary cache writes on the current process.
+pub fn with_account_storage_lock<T>(f: impl FnOnce() -> T) -> T {
+    let already_held = ACCOUNT_STORAGE_LOCK_DEPTH.with(|depth| depth.get() > 0);
+    let _mutex_guard = if already_held {
+        None
+    } else {
+        Some(
+            ACCOUNT_STORAGE_LOCK
+                .get_or_init(|| std::sync::Mutex::new(()))
+                .lock()
+                .unwrap_or_else(|err| err.into_inner()),
+        )
+    };
+    ACCOUNT_STORAGE_LOCK_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+    let _guard = AccountStorageLockGuard { _mutex_guard };
+    f()
+}
+
+pub(crate) fn has_saved_account_snapshots() -> bool {
+    let Ok(entries) = std::fs::read_dir("accounts") else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("json"))
+}
+
 /// Load locally cached conversations scoped strictly to `uin` (`accounts/<uin>_threads.json`),
-/// falling back to legacy `threads_cache.json` ONLY when `uin` is empty/unassigned.
+/// falling back to legacy `threads_cache.json` ONLY when no saved account snapshots exist yet.
 pub fn load_threads_cache_for(uin: &str) -> Vec<Thread> {
     if crate::account_manager::is_safe_uin(uin) {
-        let acc_path = crate::account_manager::threads_snapshot_path(uin);
-        if let Ok(text) = std::fs::read_to_string(&acc_path) {
-            if let Ok(mut threads) = serde_json::from_str::<Vec<Thread>>(&text) {
-                deduplicate_threads(&mut threads, None);
-                repair_poll_notices(&mut threads);
-                return threads;
+        return with_account_storage_lock(|| {
+            let acc_path = crate::account_manager::threads_snapshot_path(uin);
+            if let Ok(text) = std::fs::read_to_string(&acc_path) {
+                if let Ok(mut threads) = serde_json::from_str::<Vec<Thread>>(&text) {
+                    deduplicate_threads(&mut threads, None);
+                    repair_poll_notices(&mut threads);
+                    prune_invalid_placeholder_threads(&mut threads);
+                    return threads;
+                }
             }
-        }
+            Vec::new()
+        });
+    }
+    if has_saved_account_snapshots() {
         return Vec::new();
     }
     if std::path::Path::new("session.json").exists() {
@@ -2026,6 +2111,7 @@ pub fn load_threads_cache_for(uin: &str) -> Vec<Thread> {
             if let Ok(mut threads) = serde_json::from_str::<Vec<Thread>>(&text) {
                 deduplicate_threads(&mut threads, None);
                 repair_poll_notices(&mut threads);
+                prune_invalid_placeholder_threads(&mut threads);
                 return threads;
             }
         }
@@ -2039,38 +2125,42 @@ pub fn load_gui_thread_summaries(uin: &str, cloud_id: &str) -> anyhow::Result<Ve
         return Ok(Vec::new());
     }
 
-    let db_path = crate::store::db_path_for_account(uin);
-    let mut store = crate::store::MessageStore::open(&db_path)?;
-    let snapshot = crate::account_manager::threads_snapshot_path(uin);
-    let pending = crate::account_manager::pending_threads_snapshot_path(uin);
-    if !pending.exists() {
-        match std::fs::rename(&snapshot, &pending) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
-        }
-    }
-
-    let mut summaries = Vec::new();
-    let mut has_pending = false;
-    for (source, importing) in [(&pending, true), (&snapshot, false)] {
-        match std::fs::File::open(source) {
-            Ok(file) => {
-                summaries.extend(store.ingest_startup_snapshot(file)?);
-                has_pending |= importing;
+    with_account_storage_lock(|| {
+        let db_path = crate::store::db_path_for_account(uin);
+        let mut store = crate::store::MessageStore::open(&db_path)?;
+        store.ensure_storage_owner(uin)?;
+        let snapshot = crate::account_manager::threads_snapshot_path(uin);
+        let pending = crate::account_manager::pending_threads_snapshot_path(uin);
+        if !pending.exists() {
+            match std::fs::rename(&snapshot, &pending) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
         }
-    }
 
-    store.hydrate_gui_thread_summaries(&mut summaries, cloud_id)?;
-    if has_pending {
-        let compact = serde_json::to_vec(&summaries)?;
-        crate::data_dir::write_private_atomic(&snapshot, &compact)?;
-        std::fs::remove_file(pending)?;
-    }
-    Ok(summaries)
+        let mut summaries = Vec::new();
+        let mut has_pending = false;
+        for (source, importing) in [(&pending, true), (&snapshot, false)] {
+            match std::fs::File::open(source) {
+                Ok(file) => {
+                    summaries.extend(store.ingest_startup_snapshot(file)?);
+                    has_pending |= importing;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+
+        store.hydrate_gui_thread_summaries(&mut summaries, cloud_id)?;
+        prune_invalid_placeholder_threads(&mut summaries);
+        if has_pending {
+            let compact = serde_json::to_vec(&summaries)?;
+            crate::data_dir::write_private_atomic(&snapshot, &compact)?;
+            std::fs::remove_file(pending)?;
+        }
+        Ok(summaries)
+    })
 }
 
 /// Notice text for a `group.poll` event, from the localized template Zalo sends in
@@ -2152,40 +2242,67 @@ pub fn load_threads_cache() -> Vec<Thread> {
     Vec::new()
 }
 
-/// Persist thread-list snapshot strictly to `accounts/<uin>_threads.json` when `uin` is known
-/// (never touching a shared `threads_cache.json` across accounts).
+/// Persist summary-only thread-list metadata strictly to `accounts/<uin>_threads.json` when `uin` is valid.
 pub fn save_threads_cache_for(uin: &str, threads: &[Thread]) {
-    let keep = crate::store::MessageStore::PRELOAD_MSGS;
+    if !crate::account_manager::is_safe_uin(uin) {
+        return;
+    }
     let slim: Vec<Thread> = threads
         .iter()
-        .map(|t| Thread {
-            presentation: t.presentation.clone(),
-            unread: t.unread.clone(),
-            id: t.id.clone(),
-            name: t.name.clone(),
-            preview: t.preview.clone(),
-            time: t.time.clone(),
-            avatar: t.avatar.clone(),
-            is_group: t.is_group,
-            messages: t.messages[t.messages.len().saturating_sub(keep)..].to_vec(),
-            vanish: t.vanish.clone(),
+        .filter(|t| !t.id.trim().is_empty() && t.id.trim() != "0")
+        .map(|t| {
+            let mut summary = t.clone();
+            summary.refresh_sidebar_presentation();
+            if let Some(newest) = summary
+                .messages
+                .iter()
+                .max_by_key(|m| crate::clock::normalize_ts_ms(m.ts))
+            {
+                if summary.preview.trim().is_empty() && !newest.text.trim().is_empty() {
+                    summary.preview =
+                        resolve_thread_preview_source(&newest.text, Some(newest)).replace('\n', " ");
+                }
+                if summary.time.trim().is_empty() && !newest.time.trim().is_empty() {
+                    summary.time = newest.time.clone();
+                }
+            }
+            summary.messages.clear();
+            summary
         })
         .collect();
-    if let Ok(text) = serde_json::to_string(&slim) {
-        if crate::account_manager::is_safe_uin(uin) {
+    with_account_storage_lock(|| {
+        if let Ok(text) = serde_json::to_string(&slim) {
             let _ = std::fs::create_dir_all("accounts");
             let path = crate::account_manager::threads_snapshot_path(uin);
             let _ = crate::data_dir::write_private_atomic(&path, text.as_bytes());
-            let _ = std::fs::remove_file("threads_cache.json");
-        } else {
-            let _ = std::fs::write("threads_cache.json", &text);
         }
-    }
+    });
 }
 
-/// Snapshot of the thread list for an instant first paint. Only the newest
-/// `PRELOAD_MSGS` messages per thread are kept: full history lives in SQLite, and
-/// rewriting every message as pretty JSON on each change cost more than the SQLite write.
+/// Atomically persist account threads and messages to SQLite, then write the summary-only JSON cache.
+pub fn persist_account_threads_and_summary(
+    uin: &str,
+    threads: &[Thread],
+    with_user_state: bool,
+) -> anyhow::Result<usize> {
+    if !crate::account_manager::is_safe_uin(uin) {
+        anyhow::bail!("từ chối lưu dữ liệu khi thiếu UIN hợp lệ");
+    }
+    with_account_storage_lock(|| {
+        let db_path = crate::store::db_path_for_account(uin);
+        let mut store = crate::store::MessageStore::open(&db_path)?;
+        store.ensure_storage_owner(uin)?;
+        let written = if with_user_state {
+            crate::store::persist_threads(&mut store, threads)?
+        } else {
+            crate::store::persist_received_messages(&mut store, threads)?
+        };
+        save_threads_cache_for(uin, threads);
+        Ok(written)
+    })
+}
+
+/// Snapshot of the thread list for the active account (`accounts/<uin>_threads.json`).
 pub fn save_threads_cache(threads: &[Thread]) {
     let uin = active_uin_resolved().unwrap_or_default();
     save_threads_cache_for(&uin, threads);
@@ -2242,14 +2359,21 @@ pub async fn get_friends(s: &Session) -> Result<Vec<Thread>> {
             .unwrap_or_default(),
         _ => Vec::new(),
     };
+    for t in &mut threads {
+        if !t.is_group {
+            t.presentation.is_friend = Some(true);
+        }
+    }
 
-    // If Cloud của tôi (send2me) is available, place it at the top
     if let Some(li) = &s.login {
         if !li.send2me_id.is_empty() && !threads.iter().any(|t| t.id == li.send2me_id) {
             threads.insert(
                 0,
                 Thread {
-                    presentation: Default::default(),
+                    presentation: SidebarPresentation {
+                        is_friend: Some(false),
+                        ..Default::default()
+                    },
                     unread: Default::default(),
                     id: li.send2me_id.clone(),
                     name: "Cloud của tôi (Lưu trữ)".into(),
@@ -6953,10 +7077,11 @@ pub async fn get_last_msgs(s: &Session, thread_ids: &[String]) -> Result<Value> 
         anyhow::bail!("chưa đăng nhập");
     }
     let mut map = serde_json::Map::new();
-    // [O] `getLastMessagesForPreview(e)` in `compact-app-pc.js:14385933` passes `{}` on preload
-    // to fetch all recent conversation previews without overflowing URL length.
-    if thread_ids.len() <= 25 {
+    if !thread_ids.is_empty() && thread_ids.len() <= 25 {
         for id in thread_ids {
+            if !is_valid_numeric_thread_id(id) {
+                continue;
+            }
             let clean = id.trim_start_matches("group_").trim_start_matches('g');
             let key = if id.starts_with("group_") || id.starts_with('g') {
                 format!("{clean}_1")
@@ -6964,6 +7089,9 @@ pub async fn get_last_msgs(s: &Session, thread_ids: &[String]) -> Result<Value> 
                 format!("{clean}_0")
             };
             map.insert(key, json!("1"));
+        }
+        if map.is_empty() {
+            return Ok(json!({ "error_code": 0, "data": {} }));
         }
     }
     let map_str = serde_json::to_string(&map).unwrap_or_else(|_| "{}".into());
@@ -6995,12 +7123,25 @@ pub async fn get_pinned(s: &Session) -> Result<Value> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
-    let path = format!("/api/pinconvers/list?{}", s.common_params());
+    let body = obj(&[("imei", json!(s.imei))]);
+    let params = match s.encoded_params(&body) {
+        Ok(p) => format!("params={p}"),
+        Err(e) => {
+            crate::logger::log_error("chat::get_pinned::encoded_params", &e.to_string());
+            Session::plain_params(&body)
+        }
+    };
+    let suffix = if params.is_empty() {
+        String::new()
+    } else {
+        format!("&{params}")
+    };
+    let path = format!("/api/pinconvers/list?{}{suffix}", s.common_params());
     let resp = match s.get_endpoint("conversation", &path).await {
         Ok(v) => v,
         Err(_) => {
             let url = format!(
-                "{}/api/pinconvers/list?{}",
+                "{}/api/pinconvers/list?{}{suffix}",
                 s.domains.conversation,
                 s.common_params()
             );
@@ -7010,16 +7151,85 @@ pub async fn get_pinned(s: &Session) -> Result<Value> {
     Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
 }
 
+/// Returns `true` when `id` (after stripping at most one Zalo group/user/OA prefix) is non-zero digits.
+pub fn is_valid_numeric_thread_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    let clean = trimmed
+        .strip_prefix("group_")
+        .or_else(|| trimmed.strip_prefix("g_"))
+        .or_else(|| trimmed.strip_prefix("G_"))
+        .or_else(|| trimmed.strip_prefix("oa_"))
+        .or_else(|| trimmed.strip_prefix("OA_"))
+        .or_else(|| trimmed.strip_prefix('g'))
+        .or_else(|| trimmed.strip_prefix('G'))
+        .or_else(|| trimmed.strip_prefix('u'))
+        .or_else(|| trimmed.strip_prefix('U'))
+        .unwrap_or(trimmed)
+        .trim();
+    !clean.is_empty() && clean != "0" && clean.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Returns `true` when `id` is a 13-digit Unix millisecond timestamp erroneously parsed as a thread ID.
+pub fn is_epoch_ms_timestamp_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    trimmed.len() == 13
+        && trimmed
+            .parse::<u64>()
+            .is_ok_and(|n| (1_500_000_000_000..=2_500_000_000_000).contains(&n))
+}
+
+/// Returns `true` when `id` is a real pinned conversation ID (not `"m1"`, `"0"`, or an epoch timestamp).
+pub fn is_valid_pinned_conversation_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    !trimmed.is_empty()
+        && trimmed != "0"
+        && !trimmed.eq_ignore_ascii_case("m1")
+        && !is_epoch_ms_timestamp_id(trimmed)
+        && is_valid_numeric_thread_id(trimmed)
+}
+
+/// Sanitize persisted or server-supplied pinned thread IDs, removing `"m1"` and 13-digit timestamps.
+pub fn sanitize_pinned_thread_ids(ids: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in ids {
+        let trimmed = raw.trim();
+        if !is_valid_pinned_conversation_id(trimmed) {
+            continue;
+        }
+        let clean = if trimmed.starts_with("group_")
+            || trimmed.starts_with("g_")
+            || trimmed.starts_with("G_")
+            || trimmed.starts_with('g')
+            || trimmed.starts_with('G')
+        {
+            trimmed.to_string()
+        } else {
+            trimmed
+                .trim_start_matches('u')
+                .trim_start_matches('U')
+                .trim()
+                .to_string()
+        };
+        if !clean.is_empty() && !out.contains(&clean) {
+            out.push(clean);
+        }
+    }
+    out
+}
+
 fn extract_pinned_id_from_value(item: &Value) -> Option<String> {
     if let Some(s) = item.as_str() {
         let trimmed = s.trim();
-        if !trimmed.is_empty() {
+        if is_valid_pinned_conversation_id(trimmed) {
             return Some(trimmed.to_string());
         }
     }
     if let Some(n) = item.as_i64() {
         if n > 0 {
-            return Some(n.to_string());
+            let s = n.to_string();
+            if is_valid_pinned_conversation_id(&s) {
+                return Some(s);
+            }
         }
     }
     if let Some(obj) = item.as_object() {
@@ -7035,13 +7245,16 @@ fn extract_pinned_id_from_value(item: &Value) -> Option<String> {
             if let Some(v) = obj.get(key) {
                 if let Some(s) = v.as_str() {
                     let trimmed = s.trim();
-                    if !trimmed.is_empty() {
+                    if is_valid_pinned_conversation_id(trimmed) {
                         return Some(trimmed.to_string());
                     }
                 }
                 if let Some(n) = v.as_i64() {
                     if n > 0 {
-                        return Some(n.to_string());
+                        let s = n.to_string();
+                        if is_valid_pinned_conversation_id(&s) {
+                            return Some(s);
+                        }
                     }
                 }
             }
@@ -7050,8 +7263,24 @@ fn extract_pinned_id_from_value(item: &Value) -> Option<String> {
     None
 }
 
+/// Parse `/api/pinconvers/list` returning `None` on transport/API errors so existing local pins are not wiped.
+pub fn parse_pinned_conversations_checked(resp: &Value) -> Option<Vec<String>> {
+    if let Some(code) = resp.get("error_code").and_then(Value::as_i64) {
+        if code == 212 {
+            return Some(Vec::new());
+        }
+        if code != 0 {
+            return None;
+        }
+    }
+    Some(parse_pinned_conversations(resp))
+}
+
 /// Parse list of pinned conversation IDs from `/api/pinconvers/list` response (#87).
 pub fn parse_pinned_conversations(resp: &Value) -> Vec<String> {
+    if resp.get("error_code").and_then(Value::as_i64) == Some(212) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let data_node = if let Some(s) = resp.get("data").and_then(Value::as_str) {
         serde_json::from_str::<Value>(s.trim())
@@ -7063,7 +7292,7 @@ pub fn parse_pinned_conversations(resp: &Value) -> Vec<String> {
     let mut check_array = |arr: &[Value]| {
         for item in arr {
             if let Some(id) = extract_pinned_id_from_value(item) {
-                if !out.contains(&id) {
+                if is_valid_pinned_conversation_id(&id) && !out.contains(&id) {
                     out.push(id);
                 }
             }
@@ -7084,15 +7313,6 @@ pub fn parse_pinned_conversations(resp: &Value) -> Vec<String> {
         ] {
             if let Some(arr) = obj.get(key).and_then(Value::as_array) {
                 check_array(arr);
-            }
-        }
-        if out.is_empty() {
-            for (_, val) in obj {
-                if let Some(id) = extract_pinned_id_from_value(val) {
-                    if !out.contains(&id) {
-                        out.push(id);
-                    }
-                }
             }
         }
     }
@@ -7141,12 +7361,10 @@ pub fn is_pinned_in_list(thread_id: &str, is_group: bool, pinned_ids: &[String])
     })
 }
 
-/// Apply server pinned status to threads.
+/// Apply authoritative server pinned status to threads, clearing stale local pins.
 pub fn apply_pinned_threads(threads: &mut [Thread], pinned_ids: &[String]) {
     for t in threads.iter_mut() {
-        if is_pinned_in_list(&t.id, t.is_group, pinned_ids) {
-            t.presentation.pinned = true;
-        }
+        t.presentation.pinned = is_pinned_in_list(&t.id, t.is_group, pinned_ids);
     }
 }
 
@@ -8052,12 +8270,17 @@ async fn poll_messages_and_previews(
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
-    // 1. Poll live/offline message queues via `getChatFromPolling` (follow `more == 1` / `resetLastActionId` up to 3 batches)
+    let self_uin = s
+        .login
+        .as_ref()
+        .map(|l| l.uin.as_str())
+        .filter(|u| crate::account_manager::is_safe_uin(u))
+        .map(str::to_owned);
     for _ in 0..3 {
         let Ok(lp_resp) = get_chat_from_polling(s, state).await else {
             break;
         };
-        merge_previews(threads, &lp_resp);
+        merge_previews_for_account(threads, &lp_resp, self_uin.as_deref());
         let data_node = lp_resp.get("data").unwrap_or(&lp_resp);
         let more = data_node.get("more").and_then(Value::as_i64).unwrap_or(0);
         let has_reset = pick_str(data_node, &["resetLastActionId"])
@@ -8067,13 +8290,13 @@ async fn poll_messages_and_previews(
             break;
         }
     }
-    // 2. Poll conversation previews via `get-last-msgs` (both empty map and populated known thread IDs)
     if let Ok(preview_resp) = get_last_msgs(s, &[]).await {
-        merge_previews(threads, &preview_resp);
+        merge_previews_for_account(threads, &preview_resp, self_uin.as_deref());
     }
+    prune_invalid_placeholder_threads(threads);
     let known_ids: Vec<String> = threads
         .iter()
-        .filter(|t| !t.id.is_empty())
+        .filter(|t| !t.id.is_empty() && is_valid_numeric_thread_id(&t.id))
         .map(|t| {
             if t.is_group && !t.id.starts_with('g') && !t.id.starts_with("group_") {
                 format!("g{}", t.id)
@@ -8084,11 +8307,10 @@ async fn poll_messages_and_previews(
         .collect();
     for chunk in known_ids.chunks(25) {
         if let Ok(preview_resp) = get_last_msgs(s, chunk).await {
-            merge_previews(threads, &preview_resp);
+            merge_previews_for_account(threads, &preview_resp, self_uin.as_deref());
         }
     }
     if preload_group_history {
-        // 2b. Sync Cloud của tôi (`send2me_id`) and group conversations via `/api/cm/getrecentv2`
         let send2me_id = s
             .login
             .as_ref()
@@ -8099,7 +8321,7 @@ async fn poll_messages_and_previews(
                 if let Some(t) = threads.iter_mut().find(|t| t.id == send2me_id) {
                     merge_group_history(t, &cm_resp);
                 } else {
-                    merge_previews(threads, &cm_resp);
+                    merge_previews_for_account(threads, &cm_resp, self_uin.as_deref());
                 }
             }
         }
@@ -8119,12 +8341,9 @@ async fn poll_messages_and_previews(
     resolve_thread_names(s, threads).await;
     threads.retain(|t| !t.messages.is_empty() || !t.name.starts_with("Người dùng "));
     deduplicate_threads(threads, None);
-    let uin = s.login.as_ref().map(|l| l.uin.as_str()).unwrap_or_default();
-    let acc_db = crate::store::db_path_for_account(uin);
-    if let Ok(mut store) = crate::store::MessageStore::open(&acc_db) {
-        let _ = crate::store::persist_threads(&mut store, threads);
+    if let Some(uin) = self_uin.as_deref() {
+        let _ = persist_account_threads_and_summary(uin, threads, false);
     }
-    save_threads_cache_for(uin, threads);
     Ok(())
 }
 
@@ -9533,6 +9752,13 @@ pub fn parse_zinstant_html(html: &str, base: &OaRichCard) -> Option<OaRichCard> 
 }
 
 pub(crate) fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
+    parse_chat_message_for_account(it, None)
+}
+
+pub(crate) fn parse_chat_message_for_account(
+    it: &Value,
+    self_uin: Option<&str>,
+) -> Option<ChatMessage> {
     let msg_type = normalize_msg_type(it);
 
     let raw_content_val = it
@@ -9660,9 +9886,11 @@ pub(crate) fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
             || link_src.as_deref() == Some("Hình ảnh Zalo")
             || link_url.as_deref().is_some_and(is_zalo_photo_cdn_url)
             || link_thumb.as_deref().is_some_and(is_zalo_photo_cdn_url));
+    let is_explicit_photo_type = matches!(msg_type.as_str(), "chat.photo" | "photo" | "2" | "11");
     let is_file_msg = !is_voice_msg
         && !is_video_msg
         && !is_location_msg
+        && !is_explicit_photo_type
         && oa_card.is_none()
         && (matches!(
             msg_type.as_str(),
@@ -9702,7 +9930,14 @@ pub(crate) fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
         let trimmed_c = content.trim();
         let is_raw_url_content =
             trimmed_c.starts_with("http://") || trimmed_c.starts_with("https://");
-        if trimmed_c.is_empty() || is_raw_url_content {
+        let is_hash_image_filename = trimmed_c.len() >= 16
+            && !trimmed_c.contains(' ')
+            && is_zalo_photo_cdn_url(&format!("https://local/{trimmed_c}"));
+        if trimmed_c.is_empty()
+            || is_raw_url_content
+            || trimmed_c.starts_with("[Tập tin]")
+            || is_hash_image_filename
+        {
             if let Some(cap) = link_desc.as_deref().map(str::trim).filter(|d| {
                 !d.is_empty() && !d.starts_with("http://") && !d.starts_with("https://")
             }) {
@@ -9916,18 +10151,13 @@ pub(crate) fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
         })
         .unwrap_or_default();
 
-    let display_sender = it
-        .get("dName")
-        .or_else(|| it.get("displayName"))
-        .or_else(|| it.get("fromName"))
-        .or_else(|| it.get("senderName"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| uid_from.clone());
+    let self_uin_clean = self_uin
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "0");
 
     let is_outgoing = uid_from == "0"
         || uid_from.is_empty()
+        || self_uin_clean.is_some_and(|me| uid_from == me)
         || it
             .get("isOutgoing")
             .and_then(Value::as_bool)
@@ -9937,6 +10167,26 @@ pub(crate) fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
             .and_then(Value::as_i64)
             .map(|n| n == 1)
             .unwrap_or(false);
+
+    let raw_display_sender = it
+        .get("dName")
+        .or_else(|| it.get("displayName"))
+        .or_else(|| it.get("fromName"))
+        .or_else(|| it.get("senderName"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty() && !s.starts_with("Hội thoại ") && !s.starts_with("Người dùng ")
+        })
+        .map(str::to_string);
+
+    let display_sender = if is_outgoing
+        && (uid_from == "0" || self_uin_clean.is_some_and(|me| uid_from == me))
+    {
+        "Tôi".to_owned()
+    } else {
+        raw_display_sender.unwrap_or_else(|| uid_from.clone())
+    };
 
     let ts = it
         .get("ts")
@@ -10167,15 +10417,15 @@ fn is_group_flag(v: &Value) -> bool {
         .unwrap_or(false)
 }
 
-fn extract_message_thread_id_ext(
+fn extract_message_thread_id_for_account(
     entry: &Value,
     m_val: &Value,
     in_group_bucket: bool,
     cloud_thread_id: Option<&str>,
+    self_uin: Option<&str>,
 ) -> Option<(String, bool)> {
     let is_group = in_group_bucket || is_group_flag(m_val) || is_group_flag(entry);
 
-    // 1. Explicit `grid` field or `groupMsgs` bucket (`e.msgKey = GROUPID_PREFIX + e.idTo` in `sync-v2-sub-worker.js:3500340`)
     for obj in [m_val, entry] {
         if let Some(grid) = pick_str(obj, &["grid", "groupId"]) {
             if !grid.is_empty() && grid != "0" {
@@ -10195,31 +10445,48 @@ fn extract_message_thread_id_ext(
         }
     }
 
-    // [O] `sync-v2-sub-worker.js:3500260`:
-    //   `"0" == e.idTo && "0" == e.uidFrom && (e.idTo = "" + this.userId)`
-    // [O] `sync-v2-sub-worker.js:829500` (`_filterDuplicatedMessages`):
-    //   `e.isGroup ? e.msgKey : "0" == e.idTo ? e.uidFrom : e.idTo`
     let uid_from = pick_str(m_val, &["uidFrom", "fromUid", "fromId", "senderId"])
         .or_else(|| pick_str(entry, &["uidFrom", "fromUid", "fromId", "senderId"]))
         .unwrap_or_default();
     let id_to = pick_str(m_val, &["idTo", "toid", "toId"])
         .or_else(|| pick_str(entry, &["idTo", "toid", "toId"]))
         .unwrap_or_default();
+    let self_uin_clean = self_uin
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "0");
 
     if let Some(cid) = cloud_thread_id.filter(|c| !c.is_empty()) {
-        if ((id_to.is_empty() || id_to == "0") && (uid_from.is_empty() || uid_from == "0"))
+        if ((id_to.is_empty() || id_to == "0")
+            && (uid_from.is_empty() || uid_from == "0" || self_uin_clean == Some(uid_from.as_str())))
             || id_to == cid
             || uid_from == cid
+            || (self_uin_clean == Some(uid_from.as_str())
+                && self_uin_clean == Some(id_to.as_str()))
         {
             return Some((cid.to_string(), false));
         }
     }
 
+    if let Some(me) = self_uin_clean {
+        if !uid_from.is_empty()
+            && uid_from != "0"
+            && uid_from != me
+            && (id_to.is_empty() || id_to == "0" || id_to == me)
+        {
+            return Some((uid_from, false));
+        }
+        if (uid_from == "0" || uid_from == me)
+            && !id_to.is_empty()
+            && id_to != "0"
+            && id_to != me
+        {
+            return Some((id_to, false));
+        }
+    }
+
     if !uid_from.is_empty() && uid_from != "0" && (id_to.is_empty() || id_to == "0") {
-        // Incoming 1-1 message: peer sent it to us -> thread ID is `uid_from`
         Some((uid_from, false))
     } else if !id_to.is_empty() && id_to != "0" {
-        // Outgoing 1-1 message or conversation wrapper with explicit `idTo` -> thread ID is `id_to`
         Some((id_to, false))
     } else if !uid_from.is_empty() && uid_from != "0" {
         Some((uid_from, false))
@@ -10239,9 +10506,25 @@ fn extract_message_thread_id_ext(
     }
 }
 
+/// Drop empty non-numeric placeholder threads (e.g. unresolved base32 `globalId` entries) while preserving threads that hold messages.
+pub fn prune_invalid_placeholder_threads(threads: &mut Vec<Thread>) {
+    threads.retain(|t| {
+        is_valid_numeric_thread_id(&t.id) || !t.messages.is_empty() || !t.preview.trim().is_empty()
+    });
+}
+
 /// Fold a `get-last-msgs` or `getChatFromPolling` response into thread previews and conversation messages.
 pub fn merge_previews(threads: &mut Vec<Thread>, resp: &Value) {
-    let mut entries: Vec<(&Value, bool)> = Vec::new();
+    merge_previews_for_account(threads, resp, None);
+}
+
+/// Fold a `get-last-msgs` or `getChatFromPolling` response into thread previews using explicit account identity when available.
+pub fn merge_previews_for_account(
+    threads: &mut Vec<Thread>,
+    resp: &Value,
+    self_uin: Option<&str>,
+) {
+    let mut entries: Vec<(&Value, bool, bool)> = Vec::new();
     let parsed_str_data: Option<Value> = resp
         .get("data")
         .and_then(Value::as_str)
@@ -10262,21 +10545,21 @@ pub fn merge_previews(threads: &mut Vec<Thread>, resp: &Value) {
 
     if let Some(arr) = data_node.as_array() {
         for item in arr {
-            entries.push((item, is_group_flag(item)));
+            entries.push((item, is_group_flag(item), false));
         }
     } else if let Some(obj) = data_node.as_object() {
         let mut found_list = false;
-        for (key, is_grp) in [
-            ("msgs", false),
-            ("groupMsgs", true),
-            ("pageMsgs", false),
-            ("conversations", false),
-            ("threads", false),
-            ("allmsgs", false),
+        for (key, is_grp, is_page) in [
+            ("msgs", false, false),
+            ("groupMsgs", true, false),
+            ("pageMsgs", false, true),
+            ("conversations", false, false),
+            ("threads", false, false),
+            ("allmsgs", false, false),
         ] {
             if let Some(arr) = obj.get(key).and_then(Value::as_array) {
                 for item in arr {
-                    entries.push((item, is_grp || is_group_flag(item)));
+                    entries.push((item, is_grp || is_group_flag(item), is_page));
                 }
                 found_list = true;
             }
@@ -10286,12 +10569,10 @@ pub fn merge_previews(threads: &mut Vec<Thread>, resp: &Value) {
                 let Some(tid) = pick_str(cu, &["idTo", "threadId", "userId"]) else {
                     continue;
                 };
-                if tid.is_empty() || tid == "0" {
+                if tid.is_empty() || tid == "0" || !is_valid_numeric_thread_id(&tid) {
                     continue;
                 }
                 let is_grp = is_group_flag(cu);
-                // Only auto-create 1-1 conversation threads from `clearUnreads`; disbanded groups
-                // may linger in `clearUnreads` after removal, whereas active groups come from `get_groups`.
                 if !is_grp && !threads.iter().any(|t| t.id == tid) {
                     threads.push(Thread {
                         presentation: Default::default(),
@@ -10312,7 +10593,7 @@ pub fn merge_previews(threads: &mut Vec<Thread>, resp: &Value) {
         if !found_list {
             for (_, val) in obj {
                 if val.is_object() {
-                    entries.push((val, is_group_flag(val)));
+                    entries.push((val, is_group_flag(val), false));
                 }
             }
         }
@@ -10329,38 +10610,43 @@ pub fn merge_previews(threads: &mut Vec<Thread>, resp: &Value) {
         })
         .collect();
 
-    for (entry, is_grp_bucket) in entries {
-        let mut raw_msgs: Vec<(&Value, bool)> = Vec::new();
+    for (entry, is_grp_bucket, is_page_bucket) in entries {
+        let mut raw_msgs: Vec<(&Value, bool, bool)> = Vec::new();
         if let Some(arr) = entry.get("messages").and_then(Value::as_array) {
             for m in arr {
-                raw_msgs.push((m, is_grp_bucket || is_group_flag(m)));
+                raw_msgs.push((m, is_grp_bucket || is_group_flag(m), is_page_bucket));
             }
         }
         if let Some(arr) = entry.get("msgs").and_then(Value::as_array) {
             for m in arr {
-                raw_msgs.push((m, is_grp_bucket || is_group_flag(m)));
+                raw_msgs.push((m, is_grp_bucket || is_group_flag(m), is_page_bucket));
             }
         }
         if let Some(arr) = entry.get("groupMsgs").and_then(Value::as_array) {
             for m in arr {
-                raw_msgs.push((m, true));
+                raw_msgs.push((m, true, false));
+            }
+        }
+        if let Some(arr) = entry.get("pageMsgs").and_then(Value::as_array) {
+            for m in arr {
+                raw_msgs.push((m, false, true));
             }
         }
         if let Some(obj) = entry.get("lastMsg").filter(|v| v.is_object()) {
-            raw_msgs.push((obj, is_grp_bucket || is_group_flag(obj)));
+            raw_msgs.push((obj, is_grp_bucket || is_group_flag(obj), is_page_bucket));
         }
         if let Some(obj) = entry.get("message").filter(|v| v.is_object()) {
-            raw_msgs.push((obj, is_grp_bucket || is_group_flag(obj)));
+            raw_msgs.push((obj, is_grp_bucket || is_group_flag(obj), is_page_bucket));
         }
         if raw_msgs.is_empty()
             && (entry.get("content").is_some()
                 || entry.get("msg").is_some()
                 || entry.get("msgId").is_some())
         {
-            raw_msgs.push((entry, is_grp_bucket));
+            raw_msgs.push((entry, is_grp_bucket, is_page_bucket));
         }
 
-        for (m_val, is_grp) in raw_msgs {
+        for (m_val, is_grp, is_page) in raw_msgs {
             if m_val.get("msgType").and_then(Value::as_str) == Some("chat.reaction") {
                 let events = crate::reactions::parse_reaction_events(m_val);
                 for ev in events {
@@ -10378,13 +10664,33 @@ pub fn merge_previews(threads: &mut Vec<Thread>, resp: &Value) {
                 continue;
             }
 
-            let Some(parsed) = parse_chat_message(m_val) else {
+            let Some(parsed) = parse_chat_message_for_account(m_val, self_uin) else {
                 continue;
             };
 
-            let Some((tid, thread_is_group)) =
-                extract_message_thread_id_ext(entry, m_val, is_grp, cloud_tid.as_deref())
-            else {
+            let Some((tid, thread_is_group)) = (if is_page {
+                pick_str(m_val, &["uidFrom", "fromUid", "fromId", "senderId"])
+                    .or_else(|| pick_str(entry, &["uidFrom", "fromUid", "fromId", "senderId"]))
+                    .filter(|s| !s.is_empty() && s != "0" && Some(s.as_str()) != self_uin)
+                    .map(|u| (u, false))
+                    .or_else(|| {
+                        extract_message_thread_id_for_account(
+                            entry,
+                            m_val,
+                            is_grp,
+                            cloud_tid.as_deref(),
+                            self_uin,
+                        )
+                    })
+            } else {
+                extract_message_thread_id_for_account(
+                    entry,
+                    m_val,
+                    is_grp,
+                    cloud_tid.as_deref(),
+                    self_uin,
+                )
+            }) else {
                 continue;
             };
             if parsed.oa_card.is_none() {
@@ -10444,6 +10750,9 @@ pub fn merge_previews(threads: &mut Vec<Thread>, resp: &Value) {
                 if thread_is_group {
                     t.is_group = true;
                 }
+                if is_page {
+                    t.presentation.is_oa = Some(true);
+                }
                 let is_incoming = !parsed.is_outgoing;
                 let parsed_ts = parsed.ts;
                 if let Some(row) = identities.find(&t.messages, &parsed) {
@@ -10484,8 +10793,31 @@ pub fn merge_previews(threads: &mut Vec<Thread>, resp: &Value) {
                         {
                             existing.text = parsed.text;
                         }
+                    } else if existing.link_url.is_none()
+                        && parsed.link_url.is_none()
+                        && existing.link_thumb.is_none()
+                        && parsed.link_thumb.is_some()
+                    {
+                        existing.link_thumb = parsed.link_thumb;
+                        if existing.link_title.is_none() {
+                            existing.link_title = parsed.link_title;
+                        }
+                        if existing.link_desc.is_none() {
+                            existing.link_desc = parsed.link_desc;
+                        }
+                        if existing.link_src.is_none() {
+                            existing.link_src = parsed.link_src;
+                        }
                     }
-                    if existing.oa_card.is_none() && parsed.oa_card.is_some() {
+                    let cur_oa_richness = existing
+                        .oa_card
+                        .as_ref()
+                        .map_or(0, OaRichCard::richness);
+                    if parsed
+                        .oa_card
+                        .as_ref()
+                        .is_some_and(|c| c.richness() > cur_oa_richness)
+                    {
                         existing.oa_card = parsed.oa_card;
                         if existing.kind == crate::message_model::MessageKind::Text
                             && parsed.kind != crate::message_model::MessageKind::Text
@@ -10534,7 +10866,10 @@ pub fn merge_previews(threads: &mut Vec<Thread>, resp: &Value) {
                 identities.insert(&parsed, 0);
                 message_indices.push(identities);
                 threads.push(Thread {
-                    presentation: Default::default(),
+                    presentation: SidebarPresentation {
+                        is_oa: if is_page { Some(true) } else { None },
+                        ..Default::default()
+                    },
                     unread: Default::default(),
                     id: tid,
                     name: default_name,
@@ -10555,12 +10890,42 @@ pub fn merge_previews(threads: &mut Vec<Thread>, resp: &Value) {
             repair_thread_quote_replies(&mut t.messages);
             if let Some(newest) = t.messages.last() {
                 if !newest.text.is_empty() {
-                    t.preview = newest.text.replace('\n', " ");
+                    let resolved = resolve_thread_preview_source(&newest.text, Some(newest));
+                    t.preview = resolved.replace('\n', " ");
                     t.time = newest.time.clone();
                 }
             }
         }
     }
+}
+
+/// Resolve sidebar preview source text, upgrading bare URLs to `[Link] <title>` and cached photo-as-file items to `[Hình ảnh]`.
+pub fn resolve_thread_preview_source(raw_preview: &str, latest_msg: Option<&ChatMessage>) -> String {
+    let trimmed = raw_preview.trim();
+    if let Some(msg) = latest_msg {
+        let is_bare_url = (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+            && !trimmed.chars().any(char::is_whitespace);
+        if is_bare_url {
+            if let Some(title) = msg
+                .link_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty() && !t.starts_with("http://") && !t.starts_with("https://"))
+            {
+                return format!("[Link] {}", title.replace('\n', " "));
+            }
+        }
+        if let Some(file_rest) = trimmed.strip_prefix("[Tập tin] ") {
+            let clean_rest = file_rest.trim();
+            let looks_img = is_zalo_photo_cdn_url(&format!("https://local/{clean_rest}"));
+            let is_photo_src = msg.link_src.as_deref() == Some("Hình ảnh Zalo")
+                || msg.link_url.as_deref().is_some_and(is_zalo_photo_cdn_url);
+            if looks_img && is_photo_src {
+                return "[Hình ảnh]".to_string();
+            }
+        }
+    }
+    raw_preview.to_string()
 }
 
 /// Merge group history response into a thread's messages, sorted by timestamp and deduplicated by msg_id.
@@ -10649,7 +11014,14 @@ pub fn merge_group_history(thread: &mut Thread, resp: &Value) {
                         existing.text = m.text;
                     }
                 }
-                if existing.oa_card.is_none() && m.oa_card.is_some() {
+                let cur_oa_richness = existing
+                    .oa_card
+                    .as_ref()
+                    .map_or(0, OaRichCard::richness);
+                if m.oa_card
+                    .as_ref()
+                    .is_some_and(|c| c.richness() > cur_oa_richness)
+                {
                     existing.oa_card = m.oa_card;
                     if existing.kind == crate::message_model::MessageKind::Text
                         && m.kind != crate::message_model::MessageKind::Text
@@ -10752,6 +11124,7 @@ pub fn is_system_or_oa_thread(thread_id: &str, thread_name: &str) -> bool {
         "cloudotp",
         "zalopay",
         "zalo cloud",
+        "zcloud",
         "zalo security",
         "zalo bảo mật",
         "zalo official",
@@ -12219,68 +12592,187 @@ pub async fn wake_phone_sync_v2(s: &Session) -> Result<String> {
     Ok(sync_id)
 }
 
+/// Default timeout (`10_000 ms`) for outbound Sync V2/V1 HTTP control and ID-resolution calls.
+pub const SYNC_HTTP_TIMEOUT_MS: u64 = 10_000;
+/// Maximum global noised IDs per `/api/gid/decrypt` (`12054`) or `/api/gid/encrypt` (`12053`) call.
+pub const SYNC_GID_CHUNK_SIZE: usize = 100;
+/// Maximum IDs per `/api/znoise` (`12390`) call.
+pub const SYNC_ZNOISE_CHUNK_SIZE: usize = 200;
+/// Recommended maximum queries per Sync V2 `cmd 590`/`12888` request (server enforces `< 30`).
+pub const SYNC2_MAX_QUERIES_PER_REQUEST: usize = 25;
+/// Hard server ceiling on queries per Sync V2 request (`< 30`).
+pub const SYNC2_HARD_QUERY_LIMIT: usize = 30;
+/// Default batch size for Sync V2 message/conversation transfer (`main-startup:86493`).
+pub const SYNC2_DEFAULT_BATCH_SIZE: u32 = 2_000;
+/// Upper bound timestamp (`Number.MAX_SAFE_INTEGER`) for full-range Sync V2 queries.
+pub const SYNC2_MAX_TS_RANGE_END: i64 = 9_007_199_254_740_991;
+/// High priority (`0`) for conversation discovery and preview Sync V2 queries.
+pub const SYNC2_PRIORITY_HIGH: u8 = 0;
+/// Normal priority (`1`) for bulk Sync V2 message queries.
+pub const SYNC2_PRIORITY_NORMAL: u8 = 1;
+
+static SYNC2_USSIDX_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Return the next monotonic `ussidx` counter for Sync V2 requests.
+pub fn next_sync_v2_ussidx() -> u64 {
+    SYNC2_USSIDX_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Reset the monotonic `ussidx` counter (for a fresh user sync session).
+pub fn reset_sync_v2_ussidx() {
+    SYNC2_USSIDX_SEQ.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Target database type for a Sync V2 request (`req.type`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sync2RequestType {
+    Conversation,
+    Message,
+}
+
+impl Sync2RequestType {
+    /// Wire representation of `req.type` (`"conversation"` or `"message"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Conversation => "conversation",
+            Self::Message => "message",
+        }
+    }
+}
+
+/// One Sync V2 query range entry inside `req.queries`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Sync2QuerySpec {
+    pub partition: String,
+    pub from: i64,
+    pub to: i64,
+    pub limit: i64,
+}
+
+/// Build a Sync V2 `requestSync` payload from explicit keys, request type, priority (`0 = HIGH`,
+/// `1 = NORMAL`), monotonic `ussidx`, and incremental `from`/`to` queries.
+///
+/// Enforces `1 <= queries.len() <= SYNC2_MAX_QUERIES_PER_REQUEST` (strictly `< 30`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_sync_v2_payload_from_parts(
+    sync_id: &str,
+    ik_pub: &str,
+    ek_pub: &str,
+    temp_key: &str,
+    device_name: &str,
+    req_type: Sync2RequestType,
+    priority: u8,
+    ussidx: u64,
+    queries: &[Sync2QuerySpec],
+) -> Result<Value> {
+    if queries.is_empty() {
+        anyhow::bail!("sync v2 request requires at least one query");
+    }
+    if queries.len() > SYNC2_MAX_QUERIES_PER_REQUEST || queries.len() >= SYNC2_HARD_QUERY_LIMIT {
+        anyhow::bail!(
+            "sync v2 request has {} queries; maximum allowed is {} (< {})",
+            queries.len(),
+            SYNC2_MAX_QUERIES_PER_REQUEST,
+            SYNC2_HARD_QUERY_LIMIT
+        );
+    }
+    let normalized_priority = if priority == SYNC2_PRIORITY_HIGH {
+        SYNC2_PRIORITY_HIGH
+    } else {
+        SYNC2_PRIORITY_NORMAL
+    };
+    Ok(json!({
+        "syncId": sync_id,
+        "syncType": 0,
+        "ek": ek_pub,
+        "ik": ik_pub,
+        "toDevice": 0,
+        "tempKey": temp_key,
+        "deviceName": device_name,
+        "req": {
+            "type": req_type.as_str(),
+            "priority": normalized_priority,
+            "queries": queries,
+            "batchSize": SYNC2_DEFAULT_BATCH_SIZE
+        },
+        "ver": 1,
+        "ussidx": ussidx
+    }))
+}
+
+/// Build a Sync V2 `requestSync` payload using the active session keys, explicit request type,
+/// priority (`0 = HIGH`, `1 = NORMAL`), `ussidx`, and incremental `from`/`to` queries.
+pub fn build_sync_v2_payload_with_options(
+    s: &Session,
+    sync_id: &str,
+    req_type: Sync2RequestType,
+    priority: u8,
+    ussidx: u64,
+    queries: &[Sync2QuerySpec],
+) -> Result<Value> {
+    let temp_key = crate::history_sync::latest_mobile_temp_key();
+    let keys = crate::history_sync::current_v2_keys()
+        .map_err(|_| anyhow::anyhow!("chưa có khóa Sync V2 — gọi wake_phone_sync_v2 trước"))?;
+    build_sync_v2_payload_from_parts(
+        sync_id,
+        &keys.ik_pub,
+        &keys.ek_pub,
+        &temp_key,
+        &s.computer_name,
+        req_type,
+        priority,
+        ussidx,
+        queries,
+    )
+}
+
 /// Tạo payload cho SyncFull v2 request theo đúng Zalo PC (`shared-worker.js:282247` & `314736`).
-/// Khi `partitions` rỗng: gửi `type: "conversation"` với partition `"conversations"`.
-/// Khi `partitions` có phần tử: gửi `type: "message"` với queries tương ứng.
+/// Khi `partitions` rỗng: gửi `type: "conversation"` với `priority = 0` (`HIGH`).
+/// Khi `partitions` có phần tử: gửi `type: "message"` với tối đa `25` (`< 30`) queries.
 pub fn build_sync_v2_payload(
     s: &Session,
     sync_id: &str,
     partitions: &[String],
 ) -> Result<serde_json::Value> {
-    let temp_key = crate::history_sync::latest_mobile_temp_key();
-    let keys = crate::history_sync::current_v2_keys()
-        .map_err(|_| anyhow::anyhow!("chưa có khóa Sync V2 — gọi wake_phone_sync_v2 trước"))?;
-    let (ik_pub, ek_pub) = (keys.ik_pub, keys.ek_pub);
-
-    // Zalo PC 26.11.12 `shared-worker.js` uses 1_000 for conversations and 100_000 for messages;
-    // keeping limits within i32 prevents mobile JSON/protobuf decoders from rejecting the request.
-    let (req_type, queries) = if partitions.is_empty() {
+    let (req_type, priority, queries) = if partitions.is_empty() {
         (
-            "conversation",
-            vec![json!({
-                "partition": "",
-                "from": 0,
-                "to": 9_007_199_254_740_991_i64,
-                "limit": 1_000_i64
-            })],
+            Sync2RequestType::Conversation,
+            SYNC2_PRIORITY_HIGH,
+            vec![Sync2QuerySpec {
+                partition: String::new(),
+                from: 0,
+                to: SYNC2_MAX_TS_RANGE_END,
+                limit: 1_000,
+            }],
         )
     } else {
-        let q: Vec<serde_json::Value> = partitions
+        let q: Vec<Sync2QuerySpec> = partitions
             .iter()
+            .take(SYNC2_MAX_QUERIES_PER_REQUEST)
             .map(|p| {
                 let partition_str = if p.starts_with("oneone/") || p.starts_with("group/") {
                     p.clone()
                 } else {
                     format!("oneone/{p}")
                 };
-                json!({
-                    "partition": partition_str,
-                    "from": 0,
-                    "to": 9_007_199_254_740_991_i64,
-                    "limit": 100_000_i64
-                })
+                Sync2QuerySpec {
+                    partition: partition_str,
+                    from: 0,
+                    to: SYNC2_MAX_TS_RANGE_END,
+                    limit: 100_000,
+                }
             })
             .collect();
-        ("message", q)
+        (Sync2RequestType::Message, SYNC2_PRIORITY_NORMAL, q)
     };
-
-    Ok(json!({
-        "syncId": sync_id,
-        "syncType": 0, // No.d.SyncFull = 0
-        "ek": ek_pub,
-        "ik": ik_pub,
-        "toDevice": 0, // No.c.Mobile = 0
-        "tempKey": temp_key,
-        "deviceName": s.computer_name,
-        "req": {
-            "type": req_type,
-            "priority": 1,
-            "queries": queries,
-            "batchSize": 2000
-        },
-        "ver": 1,
-        "ussidx": 0
-    }))
+    build_sync_v2_payload_with_options(
+        s,
+        sync_id,
+        req_type,
+        priority,
+        next_sync_v2_ussidx(),
+        &queries,
+    )
 }
 
 /// Gửi yêu cầu đồng bộ tin nhắn qua HTTP endpoint `/api/transfer-sync-v2/request-sync` (cmd `12888`, file domain).
@@ -12298,26 +12790,442 @@ pub async fn request_phone_sync_v2_http(
         "data": sync_data.to_string()
     });
     let params = s.encoded_params(&body)?;
-    let path = format!(
+    let get_path = format!(
         "/api/transfer-sync-v2/request-sync?{}&params={params}",
         s.common_params()
     );
-    if let Ok(resp) = s.get_endpoint("file", &path).await {
-        let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
-        if dec.get("error_code").and_then(Value::as_i64) == Some(0) {
-            return Ok(dec);
+    let timeout = std::time::Duration::from_millis(SYNC_HTTP_TIMEOUT_MS);
+    match tokio::time::timeout(timeout, s.get_endpoint("file", &get_path)).await {
+        Ok(Ok(resp)) => {
+            let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+            if matches!(
+                dec.get("error_code").and_then(Value::as_i64),
+                Some(0 | 211 | 1034)
+            ) {
+                return Ok(dec);
+            }
+        }
+        Ok(Err(err)) => {
+            if err
+                .downcast_ref::<crate::session::SessionError>()
+                .is_some_and(|se| matches!(se.code, 211 | 1034))
+            {
+                return Err(err);
+            }
+        }
+        Err(_) => {}
+    }
+    let post_path = format!("/api/transfer-sync-v2/request-sync?{}", s.common_params());
+    let resp = tokio::time::timeout(
+        timeout,
+        s.post_endpoint_form("file", &post_path, format!("params={params}")),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("timeout /api/transfer-sync-v2/request-sync"))??;
+    Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
+}
+
+/// Build the JSON payload for `POST /api/syncmsg/confirm` (`cmd 12111`, `"auth"` domain).
+pub fn build_confirm_sync_msg_body(sync_id: &str, confirmed: bool, imei: &str) -> Value {
+    json!({
+        "syncId": sync_id,
+        "confirmed": i32::from(confirmed),
+        "imei": imei
+    })
+}
+
+/// Confirm or decline a sync message session (`POST /api/syncmsg/confirm`, cmd `12111`,
+/// `"auth"` domain) with an explicit `10_000 ms` timeout.
+pub async fn confirm_sync_msg(s: &Session, sync_id: &str, confirmed: bool) -> Result<Value> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    let body = build_confirm_sync_msg_body(sync_id, confirmed, &s.imei);
+    let params = s.encoded_params(&body)?;
+    let path = format!("/api/syncmsg/confirm?{}", s.common_params());
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_millis(SYNC_HTTP_TIMEOUT_MS),
+        s.post_endpoint_form("auth", &path, format!("params={params}")),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("timeout /api/syncmsg/confirm"))??;
+    Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
+}
+
+/// Build the JSON payload for `POST /api/sync_action/media` (`cmd 16213`, `"sync_action"` domain).
+pub fn build_sync_media_actions_body(sync_list: &Value, imei: &str) -> Value {
+    json!({
+        "syncList": sync_list.to_string(),
+        "imei": imei
+    })
+}
+
+/// Submit post-sync media actions (`POST /api/sync_action/media`, cmd `16213`, `"sync_action"` domain)
+/// with an explicit `10_000 ms` timeout.
+pub async fn submit_sync_media_actions(s: &Session, sync_list: &Value) -> Result<Value> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    let body = build_sync_media_actions_body(sync_list, &s.imei);
+    let params = s.encoded_params(&body)?;
+    let path = format!("/api/sync_action/media?{}", s.common_params());
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_millis(SYNC_HTTP_TIMEOUT_MS),
+        s.post_endpoint_form("sync_action", &path, format!("params={params}")),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("timeout /api/sync_action/media"))??;
+    Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
+}
+
+/// Build the JSON payload for `GET /api/gid/decrypt` (`cmd 12054`, `"profile"` domain).
+pub fn build_decrypt_global_noise_ids_body(global_uids: &[String]) -> Value {
+    let inner = serde_json::to_string(global_uids).unwrap_or_else(|_| "[]".to_string());
+    json!({
+        "globalUids": inner
+    })
+}
+
+/// Parse a decrypted `/api/gid/decrypt` response into a `global_id -> local_uid` map.
+pub fn parse_decrypt_global_noise_ids_response(
+    dec: &Value,
+) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    let data = dec.get("data").unwrap_or(dec);
+    if let Some(obj) = data.as_object() {
+        for (global, val) in obj {
+            let local = match val {
+                Value::String(s) => s.trim().to_string(),
+                Value::Number(n) => n.to_string(),
+                _ => continue,
+            };
+            if !global.trim().is_empty() && !local.is_empty() && local != "0" {
+                out.insert(global.trim().to_string(), local);
+            }
         }
     }
-    let get_url = format!(
-        "{}/api/transfer-sync-v2/request-sync?{}&params={params}",
-        s.domains.file,
-        s.common_params()
-    );
-    let resp = match s.get(&get_url).await {
-        Ok(v) => v,
-        Err(_) => s.post_form(&get_url, format!("params={params}")).await?,
+    out
+}
+
+/// Resolve base32 global noised IDs via `GET /api/gid/decrypt` (`cmd 12054`), retaining
+/// all mappings completed before any chunk failure so callers can apply partial progress
+/// and retry only unresolved IDs.
+pub async fn decrypt_global_noise_ids_partial(
+    s: &Session,
+    global_uids: &[String],
+) -> (std::collections::HashMap<String, String>, Option<anyhow::Error>) {
+    let mut combined = std::collections::HashMap::new();
+    if s.login.is_none() {
+        return (combined, Some(anyhow::anyhow!("chưa đăng nhập")));
+    }
+    if global_uids.is_empty() {
+        return (combined, None);
+    }
+    let timeout = std::time::Duration::from_millis(SYNC_HTTP_TIMEOUT_MS);
+    for chunk in global_uids.chunks(SYNC_GID_CHUNK_SIZE) {
+        let body = build_decrypt_global_noise_ids_body(chunk);
+        let params = match s.encoded_params(&body) {
+            Ok(p) => p,
+            Err(err) => return (combined, Some(err)),
+        };
+        let path = format!("/api/gid/decrypt?{}&params={params}", s.common_params());
+        let resp = match tokio::time::timeout(timeout, s.get_endpoint("profile", &path)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(err)) => return (combined, Some(err)),
+            Err(_) => return (combined, Some(anyhow::anyhow!("timeout /api/gid/decrypt"))),
+        };
+        let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+        if let Some(code) = dec.get("error_code").and_then(Value::as_i64) {
+            if code != 0 {
+                let msg = dec
+                    .get("error_message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                return (
+                    combined,
+                    Some(anyhow::anyhow!("/api/gid/decrypt error_code={code}: {msg}")),
+                );
+            }
+        }
+        combined.extend(parse_decrypt_global_noise_ids_response(&dec));
+    }
+    (combined, None)
+}
+
+/// Resolve base32 global noised IDs to canonical numeric UIDs via `GET /api/gid/decrypt`
+/// (`cmd 12054`, `"profile"` domain), chunked at 100 IDs per request with a `10_000 ms` timeout.
+pub async fn decrypt_global_noise_ids(
+    s: &Session,
+    global_uids: &[String],
+) -> Result<std::collections::HashMap<String, String>> {
+    let (combined, err) = decrypt_global_noise_ids_partial(s, global_uids).await;
+    if let Some(err) = err {
+        return Err(err);
+    }
+    Ok(combined)
+}
+
+/// Build the JSON payload for `GET /api/gid/encrypt` (`cmd 12053`, `"profile"` domain).
+pub fn build_encrypt_global_noise_ids_body(noise_uids: &[String]) -> Value {
+    json!({
+        "noiseUids": noise_uids
+    })
+}
+
+/// Parse a decrypted `/api/gid/encrypt` response into a `noise_uid -> global_id` map.
+pub fn parse_encrypt_global_noise_ids_response(
+    dec: &Value,
+) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    let data = dec.get("data").unwrap_or(dec);
+    if let Some(obj) = data.as_object() {
+        for (noise_uid, val) in obj {
+            let global = match val {
+                Value::String(s) => s.trim().to_string(),
+                Value::Number(n) => n.to_string(),
+                _ => continue,
+            };
+            if !noise_uid.trim().is_empty() && !global.is_empty() && global != "0" {
+                out.insert(noise_uid.trim().to_string(), global);
+            }
+        }
+    }
+    out
+}
+
+/// Encrypt noise UIDs to global noised IDs via `GET /api/gid/encrypt` (`cmd 12053`,
+/// `"profile"` domain), chunked at 100 IDs per request with a `10_000 ms` timeout.
+pub async fn encrypt_global_noise_ids(
+    s: &Session,
+    noise_uids: &[String],
+) -> Result<std::collections::HashMap<String, String>> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    let mut combined = std::collections::HashMap::new();
+    if noise_uids.is_empty() {
+        return Ok(combined);
+    }
+    let timeout = std::time::Duration::from_millis(SYNC_HTTP_TIMEOUT_MS);
+    for chunk in noise_uids.chunks(SYNC_GID_CHUNK_SIZE) {
+        let body = build_encrypt_global_noise_ids_body(chunk);
+        let params = s.encoded_params(&body)?;
+        let path = format!("/api/gid/encrypt?{}&params={params}", s.common_params());
+        let resp = tokio::time::timeout(timeout, s.get_endpoint("profile", &path))
+            .await
+            .map_err(|_| anyhow::anyhow!("timeout /api/gid/encrypt"))??;
+        let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+        if let Some(code) = dec.get("error_code").and_then(Value::as_i64) {
+            if code != 0 {
+                let msg = dec
+                    .get("error_message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                anyhow::bail!("/api/gid/encrypt error_code={code}: {msg}");
+            }
+        }
+        combined.extend(parse_encrypt_global_noise_ids_response(&dec));
+    }
+    Ok(combined)
+}
+
+/// Bidirectional map between canonical PC conversation/user IDs and global noised IDs (`/api/znoise`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ZNoiseIdMap {
+    pub local_to_global: std::collections::HashMap<String, String>,
+    pub global_to_local: std::collections::HashMap<String, String>,
+}
+
+fn strip_sync_group_prefix(id: &str) -> Option<&str> {
+    if let Some(rest) = id
+        .strip_prefix("group/")
+        .or_else(|| id.strip_prefix("group_"))
+    {
+        return (!rest.is_empty()).then_some(rest);
+    }
+    if !id.starts_with("group") {
+        if let Some(rest) = id.strip_prefix('g') {
+            return (!rest.is_empty()).then_some(rest);
+        }
+    }
+    None
+}
+
+fn is_canonical_sync_thread_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let digits = trimmed.strip_prefix('g').unwrap_or(trimmed);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_global_noised_sync_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let body = trimmed.strip_prefix('g').unwrap_or(trimmed);
+    body.len() >= 12
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && body.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+impl ZNoiseIdMap {
+    /// Insert a `(local, global)` ID mapping pair in both directions.
+    pub fn insert_pair(&mut self, local: &str, global: &str) {
+        let local = local.trim();
+        let global = global.trim();
+        if local.is_empty() || global.is_empty() {
+            return;
+        }
+        self.local_to_global
+            .insert(local.to_string(), global.to_string());
+        self.global_to_local
+            .insert(global.to_string(), local.to_string());
+        if let Some(bare_global) = strip_sync_group_prefix(global) {
+            self.global_to_local
+                .entry(bare_global.to_string())
+                .or_insert_with(|| strip_sync_group_prefix(local).unwrap_or(local).to_string());
+        }
+        if let Some(bare_local) = strip_sync_group_prefix(local) {
+            self.local_to_global
+                .entry(bare_local.to_string())
+                .or_insert_with(|| global.to_string());
+        }
+    }
+
+    /// Merge another [`ZNoiseIdMap`] into `self`.
+    pub fn merge(&mut self, other: ZNoiseIdMap) {
+        for (local, global) in other.local_to_global {
+            self.insert_pair(&local, &global);
+        }
+    }
+
+    /// Resolve a global noised ID back to its local ID, returning the trimmed input if unknown.
+    pub fn resolve_to_local<'a>(&'a self, id: &'a str) -> &'a str {
+        let trimmed = id.trim();
+        self.global_to_local
+            .get(trimmed)
+            .or_else(|| {
+                trimmed
+                    .strip_prefix('g')
+                    .and_then(|bare| self.global_to_local.get(bare))
+            })
+            .map_or(trimmed, String::as_str)
+    }
+
+    /// Resolve a local ID to its global noised ID if known.
+    pub fn resolve_to_global(&self, local_id: &str) -> Option<&str> {
+        let trimmed = local_id.trim();
+        self.local_to_global
+            .get(trimmed)
+            .or_else(|| {
+                trimmed
+                    .strip_prefix('g')
+                    .and_then(|bare| self.local_to_global.get(bare))
+            })
+            .map(String::as_str)
+    }
+}
+
+/// Build the JSON payload for `GET /api/znoise` (`cmd 12390`, `"zwid"` domain).
+pub fn build_znoise_ids_body(fids: &[String], gids: &[String]) -> Value {
+    json!({
+        "fids": fids,
+        "gids": gids
+    })
+}
+
+/// Parse a decrypted `/api/znoise` response supporting both object maps (`{ local: global }`)
+/// and index-aligned arrays (`{ fids: [...], gids: [...] }`).
+pub fn parse_znoise_response(dec: &Value, fids: &[String], gids: &[String]) -> ZNoiseIdMap {
+    let data = dec.get("data").unwrap_or(dec);
+    let mut out = ZNoiseIdMap::default();
+    for (key, inputs) in [("fids", fids), ("gids", gids)] {
+        match data.get(key) {
+            Some(Value::Object(obj)) => {
+                for (local, val) in obj {
+                    let global = match val {
+                        Value::String(s) => s.trim().to_string(),
+                        Value::Number(n) => n.to_string(),
+                        _ => continue,
+                    };
+                    if !global.is_empty() && global != "0" {
+                        out.insert_pair(local, &global);
+                    }
+                }
+            }
+            Some(Value::Array(arr)) => {
+                for (local, val) in inputs.iter().zip(arr.iter()) {
+                    let mapped = match val {
+                        Value::String(s) => s.trim().to_string(),
+                        Value::Number(n) => n.to_string(),
+                        _ => continue,
+                    };
+                    if mapped.is_empty() || mapped == "0" {
+                        continue;
+                    }
+                    if is_global_noised_sync_id(local) && is_canonical_sync_thread_id(&mapped) {
+                        out.insert_pair(&mapped, local);
+                    } else {
+                        out.insert_pair(local, &mapped);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Resolve friend and group IDs via `GET /api/znoise` (`cmd 12390`, `"zwid"` domain with
+/// automatic `"profile"` failover via `Session::candidates("zwid")`) and explicit `10_000 ms` timeout.
+pub async fn resolve_znoise_ids(
+    s: &Session,
+    fids: &[String],
+    gids: &[String],
+) -> Result<ZNoiseIdMap> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    let mut combined = ZNoiseIdMap::default();
+    if fids.is_empty() && gids.is_empty() {
+        return Ok(combined);
+    }
+    let fid_chunks: Vec<&[String]> = if fids.is_empty() {
+        Vec::new()
+    } else {
+        fids.chunks(SYNC_ZNOISE_CHUNK_SIZE).collect()
     };
-    Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
+    let gid_chunks: Vec<&[String]> = if gids.is_empty() {
+        Vec::new()
+    } else {
+        gids.chunks(SYNC_ZNOISE_CHUNK_SIZE).collect()
+    };
+    let n_calls = fid_chunks.len().max(gid_chunks.len());
+    let timeout = std::time::Duration::from_millis(SYNC_HTTP_TIMEOUT_MS);
+    for i in 0..n_calls {
+        let f_slice = fid_chunks.get(i).copied().unwrap_or(&[]);
+        let g_slice = gid_chunks.get(i).copied().unwrap_or(&[]);
+        let body = build_znoise_ids_body(f_slice, g_slice);
+        let params = s.encoded_params(&body)?;
+        let path = format!("/api/znoise?{}&params={params}", s.common_params());
+        let resp = tokio::time::timeout(timeout, s.get_endpoint("zwid", &path))
+            .await
+            .map_err(|_| anyhow::anyhow!("timeout /api/znoise"))??;
+        let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+        if let Some(code) = dec.get("error_code").and_then(Value::as_i64) {
+            if code != 0 {
+                let msg = dec
+                    .get("error_message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                anyhow::bail!("/api/znoise error_code={code}: {msg}");
+            }
+        }
+        combined.merge(parse_znoise_response(&dec, f_slice, g_slice));
+    }
+    Ok(combined)
 }
 
 /// Tra cứu danh sách partition (`oneone/<globalId>` và `group/<globalId>`) đúng chuẩn Zalo PC
@@ -12558,6 +13466,46 @@ pub async fn clean_sync(s: &Session, public_key: &str) -> Result<Value> {
     Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
 }
 
+/// Sync V2 mobile confirmation/transfer status codes (`transfer_status.status`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Sync2MobileStatus {
+    Active = 1,
+    Idle = 2,
+    WaitingConfirm = 3,
+    Confirmed = 4,
+    BypassConfirmed = 5,
+    UserReject = 6,
+    UserCancel = 7,
+    MasterDeviceBusy = 8,
+    MasterDeviceLowStorage = 9,
+    MasterDeviceLogout = 10,
+}
+
+impl Sync2MobileStatus {
+    /// Decode a wire integer status (`1..=10`) into [`Sync2MobileStatus`].
+    pub fn from_i64(v: i64) -> Option<Self> {
+        match v {
+            1 => Some(Self::Active),
+            2 => Some(Self::Idle),
+            3 => Some(Self::WaitingConfirm),
+            4 => Some(Self::Confirmed),
+            5 => Some(Self::BypassConfirmed),
+            6 => Some(Self::UserReject),
+            7 => Some(Self::UserCancel),
+            8 => Some(Self::MasterDeviceBusy),
+            9 => Some(Self::MasterDeviceLowStorage),
+            10 => Some(Self::MasterDeviceLogout),
+            _ => None,
+        }
+    }
+
+    /// Return the wire integer representation (`1..=10`).
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
 /// Mobile sync control event received via WebSocket (`cmd 601`/`602`/`603`) or `lp_control`
 /// (`act_type: "transfer_msg" | "syncmsgmb" | "transfer_sync2"`, `main-startup.js:647494`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12565,6 +13513,149 @@ pub enum MobileSyncV1Status {
     Active,
     Idle,
     Failed(i64),
+}
+
+/// Complete typed Sync V2/V1 control event preserving `sync_id`, `SyncV2Batch.idx`,
+/// `SyncV2MobileActive`, and distinct `UserRejected` / `UserCancelled` / `MobileLowStorage` /
+/// `MobileLogout` variants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncControlEventV2 {
+    /// `act == "transfer_after_login"` — carries `temp_key` issued right after QR scan.
+    TransferAfterLogin { temp_key: String },
+    /// `act == "transfer_status"` (`status == 3`) — phone displayed confirmation prompt.
+    WaitingConfirmOnPhone { sync_id: String },
+    /// `act == "transfer_status"` (`status == 1`) — phone resumed active sync upload.
+    SyncV2MobileActive { sync_id: String },
+    /// `act == "transfer_status"` (`status == 2`) — phone went idle/backgrounded.
+    SyncV2MobileIdle { sync_id: String },
+    /// `act == "user_confirm"` (`user_action == 1 | 3`) or `transfer_status` (`status == 4 | 5`).
+    UserConfirmed {
+        sync_id: Option<String>,
+        bypass: bool,
+    },
+    /// `act == "user_confirm"` (`user_action == 0`) or `transfer_status` (`status == 6`).
+    UserRejected { sync_id: Option<String> },
+    /// `act == "transfer_status"` (`status == 7`) — user cancelled an in-progress sync on phone.
+    UserCancelled { sync_id: Option<String> },
+    /// `act == "user_confirm"` (`user_action == 2`) or `transfer_status` (`status == 8`).
+    MobileBusyRestoring { sync_id: Option<String> },
+    /// `act == "transfer_status"` (`status == 9`) — master mobile device is low on storage.
+    MobileLowStorage { sync_id: String },
+    /// `act == "transfer_status"` (`status == 10`) — master mobile device logged out.
+    MobileLogout { sync_id: String },
+    /// `act == "syncmsg_info"` — V1 phone backup archive ready to download.
+    BackupReady {
+        url: String,
+        file_name: String,
+        encrypted_key: String,
+        checksum: String,
+    },
+    /// `act == "upload_batch"` (`act_type == "transfer_sync2"`) — Sync V2 batch with optional `idx`.
+    SyncV2Batch {
+        url: String,
+        sync_id: String,
+        batch_type: u8,
+        idx: Option<u32>,
+        is_last: bool,
+    },
+    /// `act == "upload_batch"` with `err == 0`, empty `msgUrl`, and `isLast == 1`.
+    SyncV2EmptyDone { sync_id: String, idx: Option<u32> },
+    /// V1 `transfer_error` carrying active/idle status or failure code.
+    SyncV1Status {
+        pc_name: String,
+        public_key: String,
+        status: MobileSyncV1Status,
+    },
+    /// `act == "transfer_error"` or `upload_batch` with `err != 0`.
+    SyncV2Error {
+        sync_id: String,
+        idx: Option<u32>,
+        err: i64,
+        message: String,
+        is_last: bool,
+    },
+}
+
+impl SyncControlEventV2 {
+    /// Project into the backward-compatible [`MobileSyncControlEvent`] enum.
+    pub fn into_legacy(self) -> Option<MobileSyncControlEvent> {
+        match self {
+            Self::TransferAfterLogin { temp_key } => {
+                Some(MobileSyncControlEvent::TransferAfterLogin { temp_key })
+            }
+            Self::WaitingConfirmOnPhone { sync_id } => {
+                Some(MobileSyncControlEvent::WaitingConfirmOnPhone { sync_id })
+            }
+            Self::SyncV2MobileActive { .. } => None,
+            Self::SyncV2MobileIdle { sync_id } => {
+                Some(MobileSyncControlEvent::SyncV2MobileIdle { sync_id })
+            }
+            Self::UserConfirmed { .. } => Some(MobileSyncControlEvent::UserConfirmed),
+            Self::UserRejected { .. } | Self::UserCancelled { .. } => {
+                Some(MobileSyncControlEvent::UserRejected)
+            }
+            Self::MobileBusyRestoring { .. } => Some(MobileSyncControlEvent::MobileBusyRestoring),
+            Self::MobileLowStorage { sync_id } => Some(MobileSyncControlEvent::SyncV2Error {
+                sync_id,
+                err: 1105,
+                message: "Điện thoại hết dung lượng trống".to_string(),
+                is_last: true,
+            }),
+            Self::MobileLogout { sync_id } => Some(MobileSyncControlEvent::SyncV2Error {
+                sync_id,
+                err: 1107,
+                message: "Zalo trên điện thoại đã đăng xuất".to_string(),
+                is_last: true,
+            }),
+            Self::BackupReady {
+                url,
+                file_name,
+                encrypted_key,
+                checksum,
+            } => Some(MobileSyncControlEvent::BackupReady {
+                url,
+                file_name,
+                encrypted_key,
+                checksum,
+            }),
+            Self::SyncV2Batch {
+                url,
+                sync_id,
+                batch_type,
+                is_last,
+                ..
+            } => Some(MobileSyncControlEvent::SyncV2Batch {
+                url,
+                sync_id,
+                batch_type,
+                is_last,
+            }),
+            Self::SyncV2EmptyDone { sync_id, .. } => {
+                Some(MobileSyncControlEvent::SyncV2EmptyDone { sync_id })
+            }
+            Self::SyncV1Status {
+                pc_name,
+                public_key,
+                status,
+            } => Some(MobileSyncControlEvent::SyncV1Status {
+                pc_name,
+                public_key,
+                status,
+            }),
+            Self::SyncV2Error {
+                sync_id,
+                idx: _,
+                err,
+                message,
+                is_last,
+            } => Some(MobileSyncControlEvent::SyncV2Error {
+                sync_id,
+                err,
+                message,
+                is_last,
+            }),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12611,8 +13702,29 @@ pub enum MobileSyncControlEvent {
     },
 }
 
-/// Extract `transfer_msg` / `syncmsgmb` / `transfer_sync2` events from a control payload.
-pub fn extract_mobile_sync_controls(data_node: &Value) -> Vec<MobileSyncControlEvent> {
+fn parse_sync_json_i64(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| v.as_str()?.trim().parse().ok())
+}
+
+fn parse_sync_json_u32(v: &Value) -> Option<u32> {
+    v.as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .or_else(|| v.as_i64().and_then(|n| u32::try_from(n).ok()))
+        .or_else(|| v.as_str()?.trim().parse().ok())
+}
+
+fn parse_sync_json_bool_flag(v: &Value) -> bool {
+    v.as_i64()
+        .or_else(|| v.as_str()?.trim().parse().ok())
+        .or_else(|| v.as_bool().map(|b| if b { 1 } else { 0 }))
+        .unwrap_or(0)
+        == 1
+}
+
+/// Extract complete typed [`SyncControlEventV2`] events from a control payload
+/// (`act_type: "transfer_msg" | "syncmsgmb" | "transfer_sync2"`), supporting both
+/// object and stringified-JSON `data` fields.
+pub fn extract_sync_control_events_v2(data_node: &Value) -> Vec<SyncControlEventV2> {
     let mut out = Vec::new();
     let mut candidates: Vec<&Value> = Vec::new();
     if let Some(arr) = data_node.get("controls").and_then(Value::as_array) {
@@ -12649,35 +13761,28 @@ pub fn extract_mobile_sync_controls(data_node: &Value) -> Vec<MobileSyncControlE
                 .get("syncId")
                 .and_then(Value::as_str)
                 .unwrap_or("-");
-            let st_log = parsed_data
-                .get("status")
-                .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
-            let bt_log = parsed_data
-                .get("batchType")
-                .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
+            let st_log = parsed_data.get("status").and_then(parse_sync_json_i64);
+            let bt_log = parsed_data.get("batchType").and_then(parse_sync_json_i64);
+            let idx_log = parsed_data.get("idx").and_then(parse_sync_json_u32);
             let err_log = parsed_data
                 .get("err")
                 .or_else(|| parsed_data.get("errorCode"))
-                .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
-            let last_log = parsed_data.get("isLast").and_then(|v| {
-                v.as_i64()
-                    .or_else(|| v.as_str()?.parse().ok())
-                    .or_else(|| v.as_bool().map(|b| if b { 1 } else { 0 }))
-            });
+                .and_then(parse_sync_json_i64);
+            let last_log = parsed_data.get("isLast").map(parse_sync_json_bool_flag);
             let has_url = parsed_data
                 .get("msgUrl")
                 .or_else(|| parsed_data.get("url"))
                 .and_then(Value::as_str)
                 .is_some_and(|u| !u.is_empty());
             crate::logger::log_sync(&format!(
-                "ctrl transfer_sync2: act={act} sync={sid_log} status={st_log:?} batchType={bt_log:?} err={err_log:?} isLast={last_log:?} has_url={has_url}"
+                "ctrl transfer_sync2: act={act} sync={sid_log} status={st_log:?} batchType={bt_log:?} idx={idx_log:?} err={err_log:?} isLast={last_log:?} has_url={has_url}"
             ));
         } else if matches!(act_type, "transfer_msg" | "syncmsgmb")
             && !matches!(act, "transfer_after_login" | "transfer_error")
         {
             let ua_log = parsed_data
                 .get("user_action")
-                .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
+                .and_then(parse_sync_json_i64);
             let has_url = parsed_data
                 .get("url")
                 .and_then(Value::as_str)
@@ -12686,6 +13791,12 @@ pub fn extract_mobile_sync_controls(data_node: &Value) -> Vec<MobileSyncControlE
                 "ctrl {act_type}: act={act} user_action={ua_log:?} has_url={has_url}"
             ));
         }
+        let opt_sid = parsed_data
+            .get("syncId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         match act {
             "transfer_after_login" => {
                 if let Some(tk) = parsed_data
@@ -12694,7 +13805,7 @@ pub fn extract_mobile_sync_controls(data_node: &Value) -> Vec<MobileSyncControlE
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    out.push(MobileSyncControlEvent::TransferAfterLogin {
+                    out.push(SyncControlEventV2::TransferAfterLogin {
                         temp_key: tk.to_string(),
                     });
                 }
@@ -12702,71 +13813,89 @@ pub fn extract_mobile_sync_controls(data_node: &Value) -> Vec<MobileSyncControlE
             "user_confirm" => {
                 let ua = parsed_data
                     .get("user_action")
-                    .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+                    .and_then(parse_sync_json_i64)
                     .unwrap_or(-1);
+                let confirm_sid = if act_type == "transfer_sync2" {
+                    Some(opt_sid.unwrap_or_default())
+                } else {
+                    opt_sid
+                };
                 if ua == 1 || ua == 3 {
-                    out.push(MobileSyncControlEvent::UserConfirmed);
+                    out.push(SyncControlEventV2::UserConfirmed {
+                        sync_id: confirm_sid,
+                        bypass: ua == 3,
+                    });
                 } else if ua == 2 {
-                    out.push(MobileSyncControlEvent::MobileBusyRestoring);
+                    out.push(SyncControlEventV2::MobileBusyRestoring {
+                        sync_id: confirm_sid,
+                    });
                 } else if ua == 0 {
-                    out.push(MobileSyncControlEvent::UserRejected);
+                    out.push(SyncControlEventV2::UserRejected {
+                        sync_id: confirm_sid,
+                    });
                 }
             }
             "transfer_status" => {
                 let st = parsed_data
                     .get("status")
-                    .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
-                    .unwrap_or(-1);
-                let sid = parsed_data
-                    .get("syncId")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
+                    .and_then(parse_sync_json_i64)
+                    .and_then(Sync2MobileStatus::from_i64);
+                let sid = opt_sid.clone().unwrap_or_default();
                 match st {
-                    2 => out.push(MobileSyncControlEvent::SyncV2MobileIdle { sync_id: sid }),
-                    3 => out.push(MobileSyncControlEvent::WaitingConfirmOnPhone { sync_id: sid }),
-                    4 | 5 => out.push(MobileSyncControlEvent::UserConfirmed),
-                    6 | 7 => out.push(MobileSyncControlEvent::UserRejected),
-                    8 => out.push(MobileSyncControlEvent::MobileBusyRestoring),
-                    9 => out.push(MobileSyncControlEvent::SyncV2Error {
-                        sync_id: sid,
-                        err: 1105,
-                        message: "Điện thoại hết dung lượng trống".to_string(),
-                        is_last: true,
-                    }),
-                    10 => out.push(MobileSyncControlEvent::SyncV2Error {
-                        sync_id: sid,
-                        err: 1107,
-                        message: "Zalo trên điện thoại đã đăng xuất".to_string(),
-                        is_last: true,
-                    }),
-                    _ => {}
+                    Some(Sync2MobileStatus::Active) => {
+                        out.push(SyncControlEventV2::SyncV2MobileActive { sync_id: sid });
+                    }
+                    Some(Sync2MobileStatus::Idle) => {
+                        out.push(SyncControlEventV2::SyncV2MobileIdle { sync_id: sid });
+                    }
+                    Some(Sync2MobileStatus::WaitingConfirm) => {
+                        out.push(SyncControlEventV2::WaitingConfirmOnPhone { sync_id: sid });
+                    }
+                    Some(Sync2MobileStatus::Confirmed) => {
+                        out.push(SyncControlEventV2::UserConfirmed {
+                            sync_id: Some(sid),
+                            bypass: false,
+                        });
+                    }
+                    Some(Sync2MobileStatus::BypassConfirmed) => {
+                        out.push(SyncControlEventV2::UserConfirmed {
+                            sync_id: Some(sid),
+                            bypass: true,
+                        });
+                    }
+                    Some(Sync2MobileStatus::UserReject) => {
+                        out.push(SyncControlEventV2::UserRejected { sync_id: Some(sid) });
+                    }
+                    Some(Sync2MobileStatus::UserCancel) => {
+                        out.push(SyncControlEventV2::UserCancelled { sync_id: Some(sid) });
+                    }
+                    Some(Sync2MobileStatus::MasterDeviceBusy) => {
+                        out.push(SyncControlEventV2::MobileBusyRestoring { sync_id: Some(sid) });
+                    }
+                    Some(Sync2MobileStatus::MasterDeviceLowStorage) => {
+                        out.push(SyncControlEventV2::MobileLowStorage { sync_id: sid });
+                    }
+                    Some(Sync2MobileStatus::MasterDeviceLogout) => {
+                        out.push(SyncControlEventV2::MobileLogout { sync_id: sid });
+                    }
+                    None => {}
                 }
             }
             "upload_batch" => {
                 let err = parsed_data
                     .get("err")
                     .or_else(|| parsed_data.get("errorCode"))
-                    .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+                    .and_then(parse_sync_json_i64)
                     .unwrap_or(0);
-                let sid = parsed_data
-                    .get("syncId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("sync_v2_batch")
-                    .to_string();
+                let sid = opt_sid.unwrap_or_else(|| "sync_v2_batch".to_string());
                 let batch_type = parsed_data
                     .get("batchType")
-                    .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+                    .and_then(parse_sync_json_i64)
                     .unwrap_or(0) as u8;
+                let idx = parsed_data.get("idx").and_then(parse_sync_json_u32);
                 let is_last = parsed_data
                     .get("isLast")
-                    .and_then(|v| {
-                        v.as_i64()
-                            .or_else(|| v.as_str()?.parse().ok())
-                            .or_else(|| v.as_bool().map(|b| if b { 1 } else { 0 }))
-                    })
-                    .unwrap_or(0)
-                    == 1;
+                    .is_some_and(parse_sync_json_bool_flag);
                 if err != 0 {
                     let message = parsed_data
                         .get("errorMessage")
@@ -12774,8 +13903,9 @@ pub fn extract_mobile_sync_controls(data_node: &Value) -> Vec<MobileSyncControlE
                         .and_then(Value::as_str)
                         .unwrap_or("Điện thoại báo lỗi upload batch")
                         .to_string();
-                    out.push(MobileSyncControlEvent::SyncV2Error {
+                    out.push(SyncControlEventV2::SyncV2Error {
                         sync_id: sid,
+                        idx,
                         err,
                         message,
                         is_last: is_last || batch_type == 2,
@@ -12789,24 +13919,21 @@ pub fn extract_mobile_sync_controls(data_node: &Value) -> Vec<MobileSyncControlE
                     .unwrap_or_default()
                     .to_string();
                 if !url.is_empty() {
-                    out.push(MobileSyncControlEvent::SyncV2Batch {
+                    out.push(SyncControlEventV2::SyncV2Batch {
                         url,
                         sync_id: sid,
                         batch_type,
+                        idx,
                         is_last,
                     });
                 } else if is_last && act_type == "transfer_sync2" {
-                    out.push(MobileSyncControlEvent::SyncV2EmptyDone { sync_id: sid });
+                    out.push(SyncControlEventV2::SyncV2EmptyDone { sync_id: sid, idx });
                 } else {
-                    out.push(MobileSyncControlEvent::MobileBusyRestoring);
+                    out.push(SyncControlEventV2::MobileBusyRestoring { sync_id: Some(sid) });
                 }
             }
             "transfer_error" if act_type != "transfer_sync2" => {
-                let number = |field| {
-                    parsed_data
-                        .get(field)
-                        .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
-                };
+                let number = |field| parsed_data.get(field).and_then(parse_sync_json_i64);
                 let status = match (number("error_code"), number("status")) {
                     (Some(code), _) if code != 0 => MobileSyncV1Status::Failed(code),
                     (_, Some(1)) => MobileSyncV1Status::Active,
@@ -12820,7 +13947,7 @@ pub fn extract_mobile_sync_controls(data_node: &Value) -> Vec<MobileSyncControlE
                     continue;
                 };
                 if !pc_name.is_empty() && !public_key.is_empty() {
-                    out.push(MobileSyncControlEvent::SyncV1Status {
+                    out.push(SyncControlEventV2::SyncV1Status {
                         pc_name: pc_name.to_owned(),
                         public_key: public_key.to_owned(),
                         status,
@@ -12828,37 +13955,32 @@ pub fn extract_mobile_sync_controls(data_node: &Value) -> Vec<MobileSyncControlE
                 }
             }
             "transfer_error" => {
-                let sid = parsed_data
-                    .get("syncId")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
+                let sid = opt_sid.unwrap_or_default();
                 let err = parsed_data
                     .get("errorCode")
                     .or_else(|| parsed_data.get("err"))
-                    .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+                    .and_then(parse_sync_json_i64)
                     .unwrap_or(-1);
                 let batch_type = parsed_data
                     .get("batchType")
-                    .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+                    .and_then(parse_sync_json_i64)
                     .unwrap_or(0) as u8;
+                let idx = parsed_data
+                    .get("idx")
+                    .and_then(parse_sync_json_i64)
+                    .and_then(|v| u32::try_from(v).ok());
                 let is_last = parsed_data
                     .get("isLast")
-                    .and_then(|v| {
-                        v.as_i64()
-                            .or_else(|| v.as_str()?.parse().ok())
-                            .or_else(|| v.as_bool().map(|b| if b { 1 } else { 0 }))
-                    })
-                    .unwrap_or(0)
-                    == 1;
+                    .is_some_and(parse_sync_json_bool_flag);
                 let message = parsed_data
                     .get("errorMessage")
                     .or_else(|| parsed_data.get("message"))
                     .and_then(Value::as_str)
                     .unwrap_or("Điện thoại báo lỗi đồng bộ")
                     .to_string();
-                out.push(MobileSyncControlEvent::SyncV2Error {
+                out.push(SyncControlEventV2::SyncV2Error {
                     sync_id: sid,
+                    idx,
                     err,
                     message,
                     is_last: is_last || batch_type == 2,
@@ -12887,7 +14009,7 @@ pub fn extract_mobile_sync_controls(data_node: &Value) -> Vec<MobileSyncControlE
                     .unwrap_or_default()
                     .to_string();
                 if !url.is_empty() {
-                    out.push(MobileSyncControlEvent::BackupReady {
+                    out.push(SyncControlEventV2::BackupReady {
                         url,
                         file_name,
                         encrypted_key,
@@ -12899,6 +14021,15 @@ pub fn extract_mobile_sync_controls(data_node: &Value) -> Vec<MobileSyncControlE
         }
     }
     out
+}
+
+/// Extract `transfer_msg` / `syncmsgmb` / `transfer_sync2` events from a control payload
+/// in the backward-compatible [`MobileSyncControlEvent`] format.
+pub fn extract_mobile_sync_controls(data_node: &Value) -> Vec<MobileSyncControlEvent> {
+    extract_sync_control_events_v2(data_node)
+        .into_iter()
+        .filter_map(SyncControlEventV2::into_legacy)
+        .collect()
 }
 
 /// Hide or unhide a conversation (`updateItemHiddenChat` @ `compact-app-pc.js:14384423`, cmd `10049`).
@@ -13170,6 +14301,119 @@ pub fn thread_matches_inbox_filter(
         InboxTabFilter::Direct => !is_group && !is_archived,
         InboxTabFilter::Groups => is_group && !is_archived,
     }
+}
+
+/// Summary metrics for unanswered stranger conversations ("Tin nhắn từ người lạ").
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StrangerBoxSummary {
+    pub count: usize,
+    pub unread_total: usize,
+    pub latest_ts: i64,
+    pub latest_time: String,
+}
+
+/// Returns `true` when `thread` is the Cloud của tôi (`send2me`) thread.
+pub fn is_cloud_thread(thread: &Thread, send2me_id: &str) -> bool {
+    !thread.is_group
+        && ((!send2me_id.is_empty() && thread.id == send2me_id)
+            || thread.name.contains("Cloud của tôi"))
+}
+
+/// Returns `true` when `thread` is a Zalo Official Account or system account.
+pub fn is_oa_or_system_thread(thread: &Thread) -> bool {
+    !thread.is_group
+        && (thread.presentation.is_oa == Some(true)
+            || is_system_or_oa_thread(&thread.id, &thread.name)
+            || thread.messages.iter().any(|m| m.oa_card.is_some()))
+}
+
+/// Returns `true` when `thread` is a 1-1 stranger conversation (`!friend && !group && !OA && !cloud && !self`).
+pub fn is_stranger_thread(
+    thread: &Thread,
+    friend_ids: &std::collections::HashSet<String>,
+    send2me_id: &str,
+    own_uin: &str,
+) -> bool {
+    if thread.is_group || thread.id.is_empty() || thread.id == "0" {
+        return false;
+    }
+    if !own_uin.is_empty() && thread.id == own_uin {
+        return false;
+    }
+    if is_cloud_thread(thread, send2me_id) || is_oa_or_system_thread(thread) {
+        return false;
+    }
+    if thread.presentation.is_friend == Some(true) {
+        return false;
+    }
+    if !friend_ids.is_empty() {
+        return !friend_ids.contains(&thread.id);
+    }
+    match thread.presentation.is_friend {
+        Some(v) => !v,
+        None => !thread.presentation.contact_name,
+    }
+}
+
+/// Returns `true` when the local user has sent at least one message in `thread`.
+pub fn thread_responded_by_me(thread: &Thread) -> bool {
+    thread.presentation.last_outgoing || thread.messages.iter().any(|m| m.is_outgoing)
+}
+
+/// Returns `true` when `thread` belongs in the collapsed "Tin nhắn từ người lạ" box (unanswered non-hidden stranger with messages).
+pub fn is_in_stranger_box(
+    thread: &Thread,
+    friend_ids: &std::collections::HashSet<String>,
+    send2me_id: &str,
+    own_uin: &str,
+    is_hidden: bool,
+) -> bool {
+    if is_hidden {
+        return false;
+    }
+    let has_content = !thread.messages.is_empty() || !thread.preview.trim().is_empty();
+    has_content
+        && is_stranger_thread(thread, friend_ids, send2me_id, own_uin)
+        && !thread_responded_by_me(thread)
+}
+
+/// Compute count, total unread badge, and newest timestamp across conversations in the stranger box.
+pub fn summarize_stranger_box<F>(
+    threads: &[Thread],
+    unread_counts: &std::collections::HashMap<String, usize>,
+    friend_ids: &std::collections::HashSet<String>,
+    send2me_id: &str,
+    own_uin: &str,
+    mut is_hidden: F,
+) -> StrangerBoxSummary
+where
+    F: FnMut(&Thread) -> bool,
+{
+    let mut summary = StrangerBoxSummary::default();
+    for t in threads {
+        let hidden = is_hidden(t);
+        if !is_in_stranger_box(t, friend_ids, send2me_id, own_uin, hidden) {
+            continue;
+        }
+        summary.count += 1;
+        summary.unread_total += unread_counts.get(&t.id).copied().unwrap_or(0);
+        let msg_ts = t
+            .messages
+            .iter()
+            .map(|m| crate::clock::normalize_ts_ms(m.ts))
+            .max()
+            .unwrap_or(0)
+            .max(crate::clock::normalize_ts_ms(t.presentation.last_message_ts));
+        if msg_ts >= summary.latest_ts {
+            summary.latest_ts = msg_ts;
+            if let Some(last_m) = t.messages.last() {
+                summary.latest_time = last_m.time.clone();
+            } else if !t.time.is_empty() {
+                summary.latest_time = t.time.clone();
+            }
+        }
+    }
+    summary
 }
 
 /// Sum unread message counts across non-hidden archived threads for the "Khác" tab indicator.

@@ -162,7 +162,22 @@ fn load_account(uin: &str) -> anyhow::Result<(Session, Vec<Thread>)> {
         .ok()
         .and_then(|text| serde_json::from_str::<Vec<Thread>>(&text).ok())
         .unwrap_or_default();
-    Ok((session, thread_shells(threads)))
+    let mut shells = thread_shells(threads);
+    if let Some(cloud_id) = session
+        .login
+        .as_ref()
+        .map(|l| l.send2me_id.trim())
+        .filter(|id| !id.is_empty() && *id != "0")
+    {
+        if !shells.iter().any(|t| t.id == cloud_id) {
+            shells.push(Thread {
+                id: cloud_id.to_owned(),
+                name: "Cloud của tôi".to_owned(),
+                ..Default::default()
+            });
+        }
+    }
+    Ok((session, shells))
 }
 
 async fn listen(account: AccountProfile, sink: ActivitySink) {
@@ -193,7 +208,7 @@ async fn listen(account: AccountProfile, sink: ActivitySink) {
             continue;
         }
         let mut touched = known.clone();
-        crate::chat::merge_previews(&mut touched, &event.payload);
+        crate::chat::merge_previews_for_account(&mut touched, &event.payload, Some(&uin));
         touched.retain(|t| !t.messages.is_empty());
         if touched.is_empty() {
             continue;
@@ -226,18 +241,20 @@ async fn listen(account: AccountProfile, sink: ActivitySink) {
 
         let db_path = crate::store::db_path_for_account(&uin);
         let snapshot = account_manager::session_snapshot_path(&uin);
+        let persist_uin = uin.clone();
         // History writes fail open: a lost cache row must not stop notifications.
         let _ = tokio::task::spawn_blocking(move || {
-            // The account may have been removed since this frame arrived; opening the
-            // store would recreate its deleted database.
             if !snapshot.exists() {
                 return;
             }
-            if let Ok(mut store) = crate::store::MessageStore::open(&db_path) {
-                // The active account may be writing the same file right after a switch.
-                let _ = store.conn.busy_timeout(Duration::from_secs(DB_BUSY_SECS));
-                let _ = crate::store::persist_received_messages(&mut store, &touched);
-            }
+            crate::chat::with_account_storage_lock(|| {
+                if let Ok(mut store) = crate::store::MessageStore::open(&db_path) {
+                    let _ = store.conn.busy_timeout(Duration::from_secs(DB_BUSY_SECS));
+                    if store.ensure_storage_owner(&persist_uin).is_ok() {
+                        let _ = crate::store::persist_received_messages(&mut store, &touched);
+                    }
+                }
+            });
         })
         .await;
 

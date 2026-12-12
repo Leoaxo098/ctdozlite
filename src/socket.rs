@@ -26,7 +26,7 @@ use futures_util::{SinkExt, StreamExt};
 use generic_array::typenum::U16;
 use serde_json::{json, Value};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::{COOKIE, ORIGIN, USER_AGENT};
@@ -64,21 +64,273 @@ pub const CMD_SYNC_REQUEST: u16 = 590;
 pub const CMD_SYNC_ACK_DELETE: u16 = 591;
 pub const CMD_SYNC_MOBILE_WAKE_UP: u16 = 592;
 
-static WS_OUTBOUND_TX: std::sync::Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>> =
+pub const WS_SYNC_REQUEST_TIMEOUT_MS: u64 = 10_000;
+pub const WS_SYNC_ACK_DELETE_TIMEOUT_MS: u64 = 3_000;
+pub const WS_SYNC_WAKEUP_TIMEOUT_MS: u64 = 3_000;
+
+/// Typed acknowledgement returned by WS sync commands (`590` / `591` / `592`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WsSyncAck {
+    pub cmd: u16,
+    pub req_id: String,
+    pub error_code: i64,
+    pub error_message: String,
+    pub data: Value,
+}
+
+impl WsSyncAck {
+    /// True when the server acknowledged the command with `error_code == 0`.
+    pub fn is_ok(&self) -> bool {
+        self.error_code == 0
+    }
+
+    /// True when the server error code explicitly requests instant V1 fallback (`211` or `1034`).
+    pub fn is_v1_fallback_error(&self) -> bool {
+        self.error_code == 211 || self.error_code == 1034
+    }
+}
+
+/// Error returned while waiting for a WS sync (`590` / `591` / `592`) server ACK.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WsSyncAckError {
+    /// No active WebSocket sender is currently connected.
+    NotConnected,
+    /// The active WebSocket closed or was reset before the ACK arrived.
+    SocketClosed,
+    /// No ACK arrived within the command's bounded timeout.
+    Timeout { cmd: u16, timeout_ms: u64 },
+    /// The server rejected the command with a non-zero `error_code` (e.g. `211`, `1034`).
+    ServerError {
+        cmd: u16,
+        error_code: i64,
+        error_message: String,
+    },
+}
+
+impl WsSyncAckError {
+    /// True when the server error code explicitly requests instant V1 fallback (`211` or `1034`).
+    pub fn is_v1_fallback_error(&self) -> bool {
+        matches!(
+            self,
+            Self::ServerError {
+                error_code: 211 | 1034,
+                ..
+            }
+        )
+    }
+}
+
+impl std::fmt::Display for WsSyncAckError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotConnected => write!(f, "WebSocket not connected"),
+            Self::SocketClosed => write!(f, "WebSocket closed while awaiting sync ACK"),
+            Self::Timeout { cmd, timeout_ms } => {
+                write!(f, "WS cmd {cmd} ACK timed out after {timeout_ms}ms")
+            }
+            Self::ServerError {
+                cmd,
+                error_code,
+                error_message,
+            } => {
+                if error_message.is_empty() {
+                    write!(f, "WS cmd {cmd} rejected with error_code={error_code}")
+                } else {
+                    write!(
+                        f,
+                        "WS cmd {cmd} rejected with error_code={error_code}: {error_message}"
+                    )
+                }
+            }
+        }
+    }
+}
+
+impl std::error::Error for WsSyncAckError {}
+
+type SyncAckSender = oneshot::Sender<std::result::Result<WsSyncAck, WsSyncAckError>>;
+type SyncAckWaiterMap = std::collections::HashMap<String, (u64, SyncAckSender)>;
+
+static WS_OUTBOUND_TX: std::sync::Mutex<Option<(u64, mpsc::UnboundedSender<Vec<u8>>)>> =
     std::sync::Mutex::new(None);
 static WS_ACTIVE_AUTHED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static WS_ACTIVE_CONN_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static WS_CONN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static SYNC_REQ_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static SYNC_ACK_WAITERS: std::sync::OnceLock<std::sync::Mutex<SyncAckWaiterMap>> =
+    std::sync::OnceLock::new();
+
+fn sync_ack_waiters() -> &'static std::sync::Mutex<SyncAckWaiterMap> {
+    SYNC_ACK_WAITERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Generate a collision-free WS sync `reqId` combining epoch milliseconds and an atomic sequence.
+pub fn next_sync_req_id(cmd: u16) -> String {
+    let seq = SYNC_REQ_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("req_{cmd}_{}_{seq}", now_ms())
+}
+
+/// Register a `reqId`-keyed `oneshot` waiter for an outbound WS sync command.
+pub fn register_sync_ack_waiter(
+    req_id: &str,
+) -> oneshot::Receiver<std::result::Result<WsSyncAck, WsSyncAckError>> {
+    let conn_id = WS_ACTIVE_CONN_ID.load(std::sync::atomic::Ordering::Acquire);
+    let (tx, rx) = oneshot::channel();
+    if let Ok(mut map) = sync_ack_waiters().lock() {
+        map.insert(req_id.to_string(), (conn_id, tx));
+    }
+    rx
+}
+
+/// Drain and fail all pending WS sync ACK waiters immediately with [`WsSyncAckError::SocketClosed`].
+pub fn clear_pending_sync_ack_waiters() -> usize {
+    let drained: Vec<SyncAckSender> = match sync_ack_waiters().lock() {
+        Ok(mut map) => map.drain().map(|(_, (_, tx))| tx).collect(),
+        Err(_) => Vec::new(),
+    };
+    let count = drained.len();
+    for tx in drained {
+        let _ = tx.send(Err(WsSyncAckError::SocketClosed));
+    }
+    count
+}
+
+fn clear_pending_sync_ack_waiters_for_conn(conn_id: u64) -> usize {
+    let drained: Vec<SyncAckSender> = match sync_ack_waiters().lock() {
+        Ok(mut map) => {
+            let keys: Vec<String> = map
+                .iter()
+                .filter_map(|(k, (cid, _))| (*cid == conn_id).then_some(k.clone()))
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| map.remove(&k).map(|(_, tx)| tx))
+                .collect()
+        }
+        Err(_) => Vec::new(),
+    };
+    let count = drained.len();
+    for tx in drained {
+        let _ = tx.send(Err(WsSyncAckError::SocketClosed));
+    }
+    count
+}
+
+fn json_str_or_num(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn json_i64(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| v.as_str()?.trim().parse().ok())
+}
+
+/// Parse an inbound WS `590` / `591` / `592` ACK payload and resolve any matching `reqId` waiter.
+pub fn complete_sync_ack_from_payload(cmd: u16, payload: &Value) -> bool {
+    let parsed_inner = payload
+        .get("data")
+        .and_then(Value::as_str)
+        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let data_node = parsed_inner
+        .as_ref()
+        .or_else(|| payload.get("data"))
+        .unwrap_or(payload);
+
+    let req_id = payload
+        .get("reqId")
+        .and_then(json_str_or_num)
+        .or_else(|| data_node.get("reqId").and_then(json_str_or_num))
+        .or_else(|| data_node.pointer("/data/reqId").and_then(json_str_or_num));
+    let Some(req_id) = req_id else {
+        return false;
+    };
+
+    let nested_error_code = [
+        data_node.pointer("/data/error_code"),
+        data_node.pointer("/data/errorCode"),
+        data_node.pointer("/data/err"),
+        data_node.get("error_code"),
+        data_node.get("errorCode"),
+        data_node.get("err"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(json_i64)
+    .find(|&c| c != 0);
+
+    let top_error_code = payload
+        .get("error_code")
+        .or_else(|| payload.get("errorCode"))
+        .and_then(json_i64)
+        .filter(|&c| c != 0);
+
+    let error_code = top_error_code.or(nested_error_code).unwrap_or(0);
+
+    let error_message = payload
+        .get("error_message")
+        .or_else(|| payload.get("errorMessage"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            data_node
+                .pointer("/data/error_message")
+                .or_else(|| data_node.pointer("/data/errorMessage"))
+                .or_else(|| data_node.get("error_message"))
+                .or_else(|| data_node.get("errorMessage"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default()
+        .to_string();
+
+    let waiter = match sync_ack_waiters().lock() {
+        Ok(mut map) => map.remove(&req_id).map(|(_, tx)| tx),
+        Err(_) => None,
+    };
+    let Some(tx) = waiter else {
+        return false;
+    };
+
+    if error_code != 0 {
+        let _ = tx.send(Err(WsSyncAckError::ServerError {
+            cmd,
+            error_code,
+            error_message,
+        }));
+    } else {
+        let _ = tx.send(Ok(WsSyncAck {
+            cmd,
+            req_id,
+            error_code,
+            error_message,
+            data: data_node.clone(),
+        }));
+    }
+    true
+}
 
 /// True while the active account's `zpw_ws` WebSocket is connected and authenticated.
 pub fn is_connected() -> bool {
     WS_ACTIVE_AUTHED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-struct ActiveConnGuard(bool);
+struct ActiveConnGuard(Option<u64>);
 impl Drop for ActiveConnGuard {
     fn drop(&mut self) {
-        if self.0 {
-            WS_ACTIVE_AUTHED.store(false, std::sync::atomic::Ordering::Relaxed);
+        if let Some(conn_id) = self.0 {
+            if WS_ACTIVE_CONN_ID.load(std::sync::atomic::Ordering::Acquire) == conn_id {
+                WS_ACTIVE_AUTHED.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Ok(mut g) = WS_OUTBOUND_TX.lock() {
+                if matches!(g.as_ref(), Some((held_id, _)) if *held_id == conn_id) {
+                    *g = None;
+                }
+            }
+            clear_pending_sync_ack_waiters_for_conn(conn_id);
         }
     }
 }
@@ -87,33 +339,145 @@ impl Drop for ActiveConnGuard {
 pub fn send_ws_frame(cmd: u16, sub_cmd: u8, version: u8, data: Option<&Value>) -> bool {
     let frame = encode_frame(cmd, sub_cmd, version, data);
     if let Ok(guard) = WS_OUTBOUND_TX.lock() {
-        if let Some(ref tx) = *guard {
+        if let Some((_, ref tx)) = *guard {
             return tx.send(frame).is_ok();
         }
     }
     false
 }
 
-/// Emit `SYNC_MESSAGE.REQUEST_MOBILE_WAKE_UP` (`cmd 592`, `subCmd 0`) over the live WebSocket
-/// to wake up the user's phone Zalo client for cross-device message sync.
-pub fn send_mobile_wakeup(sync_id: &str) -> bool {
-    let req_id = format!("req_592_{}", now_ms());
-    let body = json!({
+fn send_ws_frame_with_waiter(
+    cmd: u16,
+    sub_cmd: u8,
+    version: u8,
+    data: Option<&Value>,
+    req_id: &str,
+) -> Option<oneshot::Receiver<std::result::Result<WsSyncAck, WsSyncAckError>>> {
+    let frame = encode_frame(cmd, sub_cmd, version, data);
+    let guard = WS_OUTBOUND_TX.lock().ok()?;
+    let (conn_id, tx) = guard.as_ref()?;
+    let (waiter_tx, rx) = oneshot::channel();
+    if let Ok(mut map) = sync_ack_waiters().lock() {
+        map.insert(req_id.to_string(), (*conn_id, waiter_tx));
+    }
+    if tx.send(frame).is_ok() {
+        Some(rx)
+    } else {
+        if let Ok(mut map) = sync_ack_waiters().lock() {
+            map.remove(req_id);
+        }
+        None
+    }
+}
+
+/// Build the flat JSON body for WS `cmd 592` (`{ syncId, toDevice: 0, reqId }`).
+pub fn build_mobile_wakeup_body(sync_id: &str, req_id: &str) -> Value {
+    json!({
         "reqId": req_id,
         "syncId": sync_id,
         "toDevice": 0
-    });
+    })
+}
+
+/// Build the nested `{ data, reqId }` JSON body for WS `cmd 590`.
+pub fn build_sync_request_body(payload: &Value, req_id: &str) -> Value {
+    json!({
+        "reqId": req_id,
+        "data": payload
+    })
+}
+
+/// Build the nested `{ data: { syncId, toDevice: 0, reason }, reqId }` JSON body for WS `cmd 591`.
+pub fn build_sync_ack_delete_body(sync_id: &str, reason: u8, req_id: &str) -> Value {
+    json!({
+        "reqId": req_id,
+        "data": {
+            "syncId": sync_id,
+            "toDevice": 0,
+            "reason": reason,
+        }
+    })
+}
+
+struct AckWaiterGuard(Option<String>);
+impl Drop for AckWaiterGuard {
+    fn drop(&mut self) {
+        if let Some(req_id) = self.0.take() {
+            if let Ok(mut map) = sync_ack_waiters().lock() {
+                map.remove(&req_id);
+            }
+        }
+    }
+}
+
+async fn send_sync_cmd_and_wait(
+    cmd: u16,
+    req_id: String,
+    body: &Value,
+    timeout_ms: u64,
+) -> std::result::Result<WsSyncAck, WsSyncAckError> {
+    let Some(rx) = send_ws_frame_with_waiter(cmd, 0, 1, Some(body), &req_id) else {
+        return Err(WsSyncAckError::NotConnected);
+    };
+    let mut guard = AckWaiterGuard(Some(req_id));
+    match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
+        Ok(Ok(res)) => {
+            guard.0 = None;
+            res
+        }
+        Ok(Err(_)) => {
+            guard.0 = None;
+            Err(WsSyncAckError::SocketClosed)
+        }
+        Err(_) => Err(WsSyncAckError::Timeout { cmd, timeout_ms }),
+    }
+}
+
+/// Emit `SYNC_MESSAGE.REQUEST_MOBILE_WAKE_UP` (`cmd 592`, `subCmd 0`) over the live WebSocket
+/// to wake up the user's phone Zalo client for cross-device message sync.
+pub fn send_mobile_wakeup(sync_id: &str) -> bool {
+    let req_id = next_sync_req_id(CMD_SYNC_MOBILE_WAKE_UP);
+    let body = build_mobile_wakeup_body(sync_id, &req_id);
     send_ws_frame(CMD_SYNC_MOBILE_WAKE_UP, 0, 1, Some(&body))
+}
+
+/// Emit `SYNC_MESSAGE.REQUEST_MOBILE_WAKE_UP` (`cmd 592`) and await its correlated WS ACK
+/// within [`WS_SYNC_WAKEUP_TIMEOUT_MS`] (`3_000 ms`).
+pub async fn send_mobile_wakeup_and_wait(
+    sync_id: &str,
+) -> std::result::Result<WsSyncAck, WsSyncAckError> {
+    let req_id = next_sync_req_id(CMD_SYNC_MOBILE_WAKE_UP);
+    let body = build_mobile_wakeup_body(sync_id, &req_id);
+    send_sync_cmd_and_wait(
+        CMD_SYNC_MOBILE_WAKE_UP,
+        req_id,
+        &body,
+        WS_SYNC_WAKEUP_TIMEOUT_MS,
+    )
+    .await
 }
 
 /// Emit `SYNC_MESSAGE.REQUEST` (`cmd 590`, `subCmd 0`) over the live WebSocket.
 pub fn send_sync_message_ws_request(payload: &Value) -> bool {
-    let req_id = format!("req_590_{}", now_ms());
-    let body = json!({
-        "reqId": req_id,
-        "data": payload
-    });
+    let req_id = next_sync_req_id(CMD_SYNC_REQUEST);
+    let body = build_sync_request_body(payload, &req_id);
     send_ws_frame(CMD_SYNC_REQUEST, 0, 1, Some(&body))
+}
+
+/// Emit `SYNC_MESSAGE.REQUEST` (`cmd 590`) and await its correlated WS ACK within
+/// [`WS_SYNC_REQUEST_TIMEOUT_MS`] (`10_000 ms`), surfacing server error codes (`211`, `1034`) immediately.
+pub async fn send_sync_message_ws_request_and_wait(
+    payload: &Value,
+) -> std::result::Result<WsSyncAck, WsSyncAckError> {
+    let req_id = next_sync_req_id(CMD_SYNC_REQUEST);
+    let body = build_sync_request_body(payload, &req_id);
+    send_sync_cmd_and_wait(
+        CMD_SYNC_REQUEST,
+        req_id,
+        &body,
+        WS_SYNC_REQUEST_TIMEOUT_MS,
+    )
+    .await
 }
 
 /// Mã lý do giải phóng phiên Sync V2 (`cmd 591`, `app.asar` `DisposeReason` enum).
@@ -127,21 +491,38 @@ pub const SYNC_DISPOSE_OUTDATED: u8 = 3;
 /// Lưu ý: `reason` trên wire BẮT BUỘC là số nguyên `0..=3` (`UserCancel=0`, `SyncSuccess=1`,
 /// `Error=2`, `OutDated=3`), gửi chuỗi sẽ bị server từ chối khiến Zalo Mobile treo "Đang đồng bộ tin nhắn...".
 pub fn send_sync_ack_delete(sync_id: &str, reason: u8) -> bool {
-    let req_id = format!("req_591_{}", now_ms());
-    let body = json!({
-        "reqId": req_id,
-        "data": {
-            "syncId": sync_id,
-            "toDevice": 0,
-            "reason": reason,
-        }
-    });
+    let req_id = next_sync_req_id(CMD_SYNC_ACK_DELETE);
+    let body = build_sync_ack_delete_body(sync_id, reason, &req_id);
     let ok = send_ws_frame(CMD_SYNC_ACK_DELETE, 0, 1, Some(&body));
     crate::logger::log_sync(&format!(
         "591 gửi: sync={} reason={} ws_591={ok}",
         sync_id, reason
     ));
     ok
+}
+
+/// Emit `SYNC_MESSAGE.ACK_DELETE_SYNC_SESSION` (`cmd 591`) and await its correlated WS ACK
+/// within [`WS_SYNC_ACK_DELETE_TIMEOUT_MS`] (`3_000 ms`).
+pub async fn send_sync_ack_delete_and_wait(
+    sync_id: &str,
+    reason: u8,
+) -> std::result::Result<WsSyncAck, WsSyncAckError> {
+    let req_id = next_sync_req_id(CMD_SYNC_ACK_DELETE);
+    let body = build_sync_ack_delete_body(sync_id, reason, &req_id);
+    let res = send_sync_cmd_and_wait(
+        CMD_SYNC_ACK_DELETE,
+        req_id,
+        &body,
+        WS_SYNC_ACK_DELETE_TIMEOUT_MS,
+    )
+    .await;
+    crate::logger::log_sync(&format!(
+        "591 ack: sync={} reason={} ok={}",
+        sync_id,
+        reason,
+        res.is_ok()
+    ));
+    res
 }
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
                   (KHTML, like Gecko) ZaloPC/26.10.11 Chrome/122.0.0.0 Electron/29.0.0 Safari/537.36";
@@ -591,11 +972,18 @@ async fn run_once(
     // A passive socket keeps its sender private: `_out_tx` stays alive so `out_rx`
     // simply never yields, and the global outbound slot keeps pointing at the active socket.
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let _conn_guard = ActiveConnGuard(role == SocketRole::Active);
+    let conn_id = if role == SocketRole::Active {
+        let id = WS_CONN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        WS_ACTIVE_CONN_ID.store(id, std::sync::atomic::Ordering::Release);
+        Some(id)
+    } else {
+        None
+    };
+    let _conn_guard = ActiveConnGuard(conn_id);
     let _out_tx = match role {
         SocketRole::Active => {
             if let Ok(mut g) = WS_OUTBOUND_TX.lock() {
-                *g = Some(out_tx);
+                *g = conn_id.map(|id| (id, out_tx));
             }
             None
         }
@@ -754,11 +1142,11 @@ async fn run_once(
                         .await;
                     trace(format!("-> pull next {qkey} {id}"));
                 }
-                // Log response của Sync V2 (590/591/592) để biết server ack hay từ chối.
                 if cmd == CMD_SYNC_REQUEST
                     || cmd == CMD_SYNC_ACK_DELETE
                     || cmd == CMD_SYNC_MOBILE_WAKE_UP
                 {
+                    complete_sync_ack_from_payload(cmd, &payload);
                     crate::logger::log_sync(&format!("WS về cmd={cmd}: {}", payload.to_string().chars().take(400).collect::<String>()));
                 }
                 if tx.send(WsEvent { cmd, sub_cmd, version, payload }).is_err() {

@@ -925,9 +925,24 @@ impl<'a> TuiApp<'a> {
             let _ = crate::store::persist_threads(st, threads);
         } else {
             #[cfg(not(test))]
-            if let Ok(mut st) = crate::store::MessageStore::open("zalo_history.db") {
-                let _ = crate::store::persist_threads(&mut st, threads);
-                self.store = Some(st);
+            {
+                let uin = self
+                    .session
+                    .login
+                    .as_ref()
+                    .map(|l| l.uin.as_str())
+                    .unwrap_or("");
+                if crate::account_manager::is_safe_uin(uin) {
+                    crate::chat::with_account_storage_lock(|| {
+                        let db_path = crate::store::db_path_for_account(uin);
+                        if let Ok(mut st) = crate::store::MessageStore::open(&db_path) {
+                            if st.ensure_storage_owner(uin).is_ok() {
+                                let _ = crate::store::persist_threads(&mut st, threads);
+                            }
+                            self.store = Some(st);
+                        }
+                    });
+                }
             }
             #[cfg(test)]
             let _ = threads;
@@ -953,12 +968,19 @@ impl<'a> TuiApp<'a> {
     fn persist_async(&self) {
         #[cfg(not(test))]
         {
+            let uin = self
+                .session
+                .login
+                .as_ref()
+                .map(|l| l.uin.clone())
+                .unwrap_or_default();
+            if !crate::account_manager::is_safe_uin(&uin) {
+                return;
+            }
             let snapshot = self.threads.clone();
             tokio::spawn(async move {
                 let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(mut st) = crate::store::MessageStore::open("zalo_history.db") {
-                        let _ = crate::store::persist_threads(&mut st, &snapshot);
-                    }
+                    let _ = crate::chat::persist_account_threads_and_summary(&uin, &snapshot, true);
                 })
                 .await;
             });

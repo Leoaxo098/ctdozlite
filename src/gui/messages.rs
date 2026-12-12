@@ -3051,10 +3051,11 @@ pub(super) fn render_message_body(
     }
 
     if let Some(oa_card) = extract_oa_card_view(msg) {
-        render_oa_rich_card(
+        return render_oa_rich_card(
             ui,
             msg,
             &oa_card,
+            &sender_label,
             pal,
             text_col,
             meta_col,
@@ -3063,7 +3064,6 @@ pub(super) fn render_message_body(
             loading_stickers,
             failed_stickers,
         );
-        return None;
     }
 
     let Some((caption, url, domain)) = extract_message_link_view(msg) else {
@@ -3261,15 +3261,64 @@ pub(super) fn render_message_body(
     body_action
 }
 
+/// Display state for an OA rich card banner or item thumbnail slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OaBannerState {
+    Loaded,
+    Loading,
+    Retrying,
+    Failed,
+}
+
+/// Classify an OA card image slot from texture cache availability and failure tracking.
+pub fn classify_oa_banner_state(
+    has_texture: bool,
+    has_failure: bool,
+    exhausted: bool,
+) -> OaBannerState {
+    if has_texture {
+        OaBannerState::Loaded
+    } else if !has_failure {
+        OaBannerState::Loading
+    } else if exhausted {
+        OaBannerState::Failed
+    } else {
+        OaBannerState::Retrying
+    }
+}
+
+/// Normalize OA card copy line endings (`\r\n` / `\r` to `\n`), collapse extra blank lines, and trim edges.
+pub fn normalize_oa_card_copy(raw: &str) -> String {
+    let lf = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(lf.len());
+    let mut blank_run = 0usize;
+    for line in lf.trim().lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            blank_run += 1;
+            if blank_run == 1 && !out.is_empty() {
+                out.push('\n');
+            }
+        } else {
+            blank_run = 0;
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(trimmed);
+        }
+    }
+    out
+}
+
 /// Returns true if `url` is a safe, externally openable HTTP(S) URL.
-pub(crate) fn is_openable_oa_url(url: &str) -> bool {
+pub fn is_openable_oa_url(url: &str) -> bool {
     let trimmed = url.trim();
     trimmed.len() >= 10
         && (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
 }
 
 /// Extract a renderable OA / MiniApp rich card from `msg`, skipping vanished or recalled messages.
-pub(crate) fn extract_oa_card_view(msg: &ChatMessage) -> Option<crate::chat::OaRichCard> {
+pub fn extract_oa_card_view(msg: &ChatMessage) -> Option<crate::chat::OaRichCard> {
     let trimmed = msg.text.trim();
     if trimmed == crate::chat::VANISH_EXPIRED_TEXT || trimmed == "[Tin nhắn đã thu hồi]" {
         return None;
@@ -3278,7 +3327,7 @@ pub(crate) fn extract_oa_card_view(msg: &ChatMessage) -> Option<crate::chat::OaR
 }
 
 /// Returns true when the card carries a banner image either at top-level or on its leading header item.
-pub(crate) fn oa_card_has_banner(card: &crate::chat::OaRichCard) -> bool {
+pub fn oa_card_has_banner(card: &crate::chat::OaRichCard) -> bool {
     card.banner_thumb
         .as_deref()
         .is_some_and(is_openable_oa_url)
@@ -3291,7 +3340,7 @@ pub(crate) fn oa_card_has_banner(card: &crate::chat::OaRichCard) -> bool {
 }
 
 /// Compute a safe, responsive OA rich card content width for any viewport width (including `< 320px`).
-pub(crate) fn compute_oa_card_width(
+pub fn compute_oa_card_width(
     max_text_width: f32,
     has_banner: bool,
     has_items: bool,
@@ -3308,7 +3357,7 @@ pub(crate) fn compute_oa_card_width(
 }
 
 /// Compute clamped banner dimensions preserving safe aspect ratios across wide and tall cover images.
-pub(crate) fn compute_oa_banner_size(tw: usize, th: usize, card_width: f32) -> (f32, f32) {
+pub fn compute_oa_banner_size(tw: usize, th: usize, card_width: f32) -> (f32, f32) {
     if !card_width.is_finite() || card_width <= 0.0 {
         return (0.0, 0.0);
     }
@@ -3322,7 +3371,7 @@ pub(crate) fn compute_oa_banner_size(tw: usize, th: usize, card_width: f32) -> (
 }
 
 /// Resolve the primary openable URL for an OA card (card URL, header item URL, or first openable CTA).
-pub(crate) fn resolve_oa_card_primary_url(card: &crate::chat::OaRichCard) -> Option<&str> {
+pub fn resolve_oa_card_primary_url(card: &crate::chat::OaRichCard) -> Option<&str> {
     card.url
         .as_deref()
         .map(str::trim)
@@ -3346,7 +3395,7 @@ pub(crate) fn resolve_oa_card_primary_url(card: &crate::chat::OaRichCard) -> Opt
 
 /// Resolve the promoted header (`banner_thumb`, `title`, `description`, `skip_first_item`) so
 /// `chat.list.action` header items render as a full-width cover without duplicating row 0.
-pub(crate) fn resolve_oa_card_header<'a>(
+pub fn resolve_oa_card_header<'a>(
     card: &'a crate::chat::OaRichCard,
 ) -> (Option<&'a str>, Option<&'a str>, Option<&'a str>, bool) {
     let top_banner = card
@@ -3395,17 +3444,6 @@ fn oa_card_badge_label(card: &crate::chat::OaRichCard) -> Option<String> {
     }
     match card.card_type.trim() {
         "miniapp" => Some("Zalo Mini App".to_string()),
-        "webcontent" => {
-            if card.banner_thumb.is_none()
-                && card.title.is_none()
-                && card.buttons.is_empty()
-                && card.items.is_empty()
-            {
-                Some("Nội dung Zalo OA".to_string())
-            } else {
-                None
-            }
-        }
         "ecard" => Some("Thiệp Zalo".to_string()),
         _ => None,
     }
@@ -3428,13 +3466,34 @@ fn attach_url_copy_menu(resp: &egui::Response, url: &str) {
     });
 }
 
+fn resolve_oa_button_url<'a>(
+    btn: &'a crate::chat::OaCardButton,
+    fallback_url: Option<&'a str>,
+) -> Option<&'a str> {
+    btn.url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| is_openable_oa_url(u))
+        .or_else(|| {
+            if btn
+                .action
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case("oa.open.url"))
+            {
+                fallback_url
+            } else {
+                None
+            }
+        })
+}
+
 fn render_oa_divider(ui: &mut egui::Ui, width: f32, pal: &ThemePalette) {
     if width <= 0.0 {
         return;
     }
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 1.0), Sense::hover());
     ui.painter()
-        .rect_filled(rect, Rounding::ZERO, pal.border.linear_multiply(0.75));
+        .rect_filled(rect, Rounding::ZERO, pal.border);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3442,6 +3501,7 @@ fn render_oa_rich_card(
     ui: &mut egui::Ui,
     msg: &ChatMessage,
     card: &crate::chat::OaRichCard,
+    sender_label: &str,
     pal: &ThemePalette,
     text_col: Color32,
     meta_col: Color32,
@@ -3449,14 +3509,15 @@ fn render_oa_rich_card(
     sticker_textures: &HashMap<String, TextureHandle>,
     loading_stickers: &mut HashSet<String>,
     failed_stickers: &HashMap<String, (u8, std::time::Instant)>,
-) {
+) -> Option<BubbleAction> {
+    let mut action: Option<BubbleAction> = None;
     let card_width = compute_oa_card_width(
         max_text_width,
         oa_card_has_banner(card),
         !card.items.is_empty(),
     );
     if card_width <= 1.0 {
-        return;
+        return None;
     }
     let primary_url = resolve_oa_card_primary_url(card);
     if card.needs_zinstant_hydrate() {
@@ -3476,15 +3537,43 @@ fn render_oa_rich_card(
     ui.set_max_width(card_width);
 
     if let Some(badge) = oa_card_badge_label(card) {
-        let badge_col = if card.card_type == "miniapp" {
-            pal.primary
-        } else {
-            meta_col
-        };
-        ui.label(RichText::new(badge).size(11.0).color(badge_col).strong());
+        ui.label(
+            RichText::new(badge)
+                .size(11.5)
+                .color(pal.text_secondary)
+                .strong(),
+        );
         ui.add_space(4.0);
         rendered_any_top = true;
     }
+
+    let zinst_key = format!("zinst_{}", msg.id);
+    if card.needs_zinstant_hydrate()
+        && banner_url.is_none()
+        && loading_stickers.contains(&zinst_key)
+    {
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(card_width, 36.0), Sense::hover());
+        ui.painter()
+            .rect_filled(rect, Rounding::same(8.0), pal.bg_input_track);
+        ui.painter().rect_stroke(
+            rect,
+            Rounding::same(8.0),
+            Stroke::new(1.0_f32, pal.border),
+        );
+        let clip = ui.painter().with_clip_rect(rect.shrink2(Vec2::new(8.0, 2.0)));
+        clip.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            format!("{} Đang tải nội dung OA…", lucide::REFRESH),
+            FontId::proportional(11.5),
+            pal.text_muted,
+        );
+        ui.add_space(6.0);
+        rendered_any_top = true;
+    }
+
+    let clean_title_raw = title_opt.map(normalize_oa_card_copy).filter(|s| !s.is_empty());
+    let clean_desc_raw = desc_opt.map(normalize_oa_card_copy).filter(|s| !s.is_empty());
 
     if let Some(b_url) = banner_url {
         let key = crate::gui::thumb_cache_key(b_url);
@@ -3495,38 +3584,143 @@ fn render_oa_rich_card(
             key.clone(),
             b_url.to_string(),
         );
-        if let Some(tex) = sticker_textures.get(&key) {
-            crate::gui::mark_texture_used(&key);
-            let [tw, th] = tex.size();
-            if tw > 2 && th > 2 {
-                let (bw, bh) = compute_oa_banner_size(tw, th, card_width);
-                let sense = if primary_url.is_some() {
-                    Sense::click()
-                } else {
-                    Sense::hover()
-                };
-                let img = egui::Image::new(tex)
-                    .fit_to_exact_size(Vec2::new(bw, bh))
-                    .maintain_aspect_ratio(false)
-                    .uv(cover_uv_for(tw as f32, th as f32, bw / bh.max(1.0)))
-                    .rounding(Rounding::same(8.0))
-                    .sense(sense);
-                let resp = ui.add(img);
+        let tex_valid = sticker_textures
+            .get(&key)
+            .filter(|tex| tex.size()[0] > 2 && tex.size()[1] > 2);
+        let has_failure = failed_stickers.contains_key(&key);
+        let exhausted =
+            has_failure && crate::gui::is_sticker_fetch_exhausted(failed_stickers, &key);
+        match classify_oa_banner_state(tex_valid.is_some(), has_failure, exhausted) {
+            OaBannerState::Loaded => {
+                if let Some(tex) = tex_valid {
+                    crate::gui::mark_texture_used(&key);
+                    let [tw, th] = tex.size();
+                    let (bw, bh) = compute_oa_banner_size(tw, th, card_width);
+                    let img = egui::Image::new(tex)
+                        .fit_to_exact_size(Vec2::new(bw, bh))
+                        .maintain_aspect_ratio(false)
+                        .uv(cover_uv_for(tw as f32, th as f32, bw / bh.max(1.0)))
+                        .rounding(Rounding::same(8.0))
+                        .sense(Sense::click());
+                    let resp = ui.add(img);
+                    ui.painter().rect_stroke(
+                        resp.rect,
+                        Rounding::same(8.0),
+                        Stroke::new(
+                            1.0_f32,
+                            if resp.hovered() {
+                                pal.primary
+                            } else {
+                                pal.border
+                            },
+                        ),
+                    );
+                    let popup_title = clean_title_raw
+                        .as_deref()
+                        .unwrap_or("Ảnh Zalo OA")
+                        .to_string();
+                    let tip = primary_url.unwrap_or("Nhấn để xem ảnh phóng to");
+                    let resp = resp
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(tip);
+                    if resp.clicked() {
+                        if let Some(u) = primary_url {
+                            let _ = open_external_url(u);
+                        } else {
+                            action = Some(BubbleAction::OpenImagePopup {
+                                tex_key: key.clone(),
+                                full_url: b_url.to_string(),
+                                title: popup_title.clone(),
+                                sender: sender_label.to_string(),
+                                time: msg.time.clone(),
+                            });
+                        }
+                    }
+                    let mut open_popup = false;
+                    resp.context_menu(|ui| {
+                        let menu_pal = if ui.visuals().dark_mode {
+                            ThemePalette::dark()
+                        } else {
+                            ThemePalette::light()
+                        };
+                        style_context_menu(ui, &menu_pal, 176.0);
+                        if context_menu_item(
+                            ui,
+                            Some(lucide::IMAGE),
+                            "Xem ảnh phóng to",
+                            &menu_pal,
+                            false,
+                        )
+                        .clicked()
+                        {
+                            open_popup = true;
+                            ui.close_menu();
+                        }
+                        if let Some(u) = primary_url {
+                            if context_menu_item(
+                                ui,
+                                Some(lucide::COPY),
+                                "Sao chép liên kết",
+                                &menu_pal,
+                                false,
+                            )
+                            .clicked()
+                            {
+                                ui.ctx().copy_text(u.to_string());
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                    if open_popup && action.is_none() {
+                        action = Some(BubbleAction::OpenImagePopup {
+                            tex_key: key,
+                            full_url: b_url.to_string(),
+                            title: popup_title,
+                            sender: sender_label.to_string(),
+                            time: msg.time.clone(),
+                        });
+                    }
+                    ui.add_space(8.0);
+                    rendered_any_top = true;
+                }
+            }
+            OaBannerState::Loading => {
+                let ph_h = (card_width * 0.44_f32).min(128.0_f32).max(64.0_f32);
+                let (rect, resp) = ui.allocate_exact_size(
+                    Vec2::new(card_width, ph_h),
+                    if primary_url.is_some() {
+                        Sense::click()
+                    } else {
+                        Sense::hover()
+                    },
+                );
+                ui.painter()
+                    .rect_filled(rect, Rounding::same(8.0), pal.bg_input_track);
                 ui.painter().rect_stroke(
-                    resp.rect,
+                    rect,
                     Rounding::same(8.0),
                     Stroke::new(
-                        if resp.hovered() && primary_url.is_some() {
-                            1.4_f32
-                        } else {
-                            0.8_f32
-                        },
+                        1.0_f32,
                         if resp.hovered() && primary_url.is_some() {
                             pal.primary
                         } else {
-                            pal.border.linear_multiply(0.8)
+                            pal.border
                         },
                     ),
+                );
+                draw_icon_image(
+                    ui.painter(),
+                    rect.center() - Vec2::new(0.0, 9.0),
+                    20.0,
+                    pal.text_muted,
+                );
+                let clip = ui.painter().with_clip_rect(rect.shrink(6.0));
+                clip.text(
+                    rect.center() + Vec2::new(0.0, 12.0),
+                    egui::Align2::CENTER_CENTER,
+                    "Đang tải ảnh bìa…",
+                    FontId::proportional(11.5),
+                    pal.text_muted,
                 );
                 if let Some(u) = primary_url {
                     let resp = resp
@@ -3537,54 +3731,167 @@ fn render_oa_rich_card(
                     }
                     attach_url_copy_menu(&resp, u);
                 }
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 rendered_any_top = true;
             }
-        } else if !failed_stickers.contains_key(&key) {
-            let ph_h = (card_width * 0.44_f32).min(128.0_f32).max(56.0_f32);
-            let (rect, resp) = ui.allocate_exact_size(
-                Vec2::new(card_width, ph_h),
-                if primary_url.is_some() {
-                    Sense::click()
-                } else {
-                    Sense::hover()
-                },
-            );
-            ui.painter()
-                .rect_filled(rect, Rounding::same(8.0), text_col.linear_multiply(0.05));
-            ui.painter().rect_stroke(
-                rect,
-                Rounding::same(8.0),
-                Stroke::new(0.8_f32, pal.border.linear_multiply(0.8)),
-            );
-            draw_icon_image(
-                ui.painter(),
-                rect.center(),
-                22.0,
-                text_col.linear_multiply(0.38),
-            );
-            if let Some(u) = primary_url {
-                let resp = resp
+            OaBannerState::Retrying => {
+                let ph_h = (card_width * 0.44_f32).min(128.0_f32).max(64.0_f32);
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(card_width, ph_h), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, Rounding::same(8.0), pal.bg_input_track);
+                ui.painter().rect_stroke(
+                    rect,
+                    Rounding::same(8.0),
+                    Stroke::new(
+                        1.0_f32,
+                        if resp.hovered() {
+                            pal.primary
+                        } else {
+                            pal.border
+                        },
+                    ),
+                );
+                draw_icon_refresh(
+                    ui.painter(),
+                    rect.center() - Vec2::new(0.0, 9.0),
+                    18.0,
+                    pal.text_muted,
+                );
+                let clip = ui.painter().with_clip_rect(rect.shrink(6.0));
+                clip.text(
+                    rect.center() + Vec2::new(0.0, 12.0),
+                    egui::Align2::CENTER_CENTER,
+                    "Đang thử tải lại ảnh…",
+                    FontId::proportional(11.5),
+                    pal.text_muted,
+                );
+                if resp
                     .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text(u);
-                if resp.clicked() {
-                    let _ = open_external_url(u);
+                    .on_hover_text("Nhấn để thử tải lại ảnh bìa ngay")
+                    .clicked()
+                {
+                    action = Some(BubbleAction::RetryMediaFetch {
+                        key,
+                        url: b_url.to_string(),
+                    });
                 }
+                ui.add_space(8.0);
+                rendered_any_top = true;
             }
-            ui.add_space(6.0);
-            rendered_any_top = true;
+            OaBannerState::Failed => {
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(card_width, 42.0_f32), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    Rounding::same(8.0),
+                    if resp.hovered() {
+                        pal.bg_hover
+                    } else {
+                        pal.bg_input_track
+                    },
+                );
+                ui.painter().rect_stroke(
+                    rect,
+                    Rounding::same(8.0),
+                    Stroke::new(
+                        1.0_f32,
+                        if resp.hovered() {
+                            pal.primary
+                        } else {
+                            pal.border
+                        },
+                    ),
+                );
+                let inner = rect.shrink2(Vec2::new(10.0, 4.0));
+                let clip = ui.painter().with_clip_rect(inner);
+                if card_width >= 210.0 {
+                    draw_icon_image(
+                        &clip,
+                        Pos2::new(inner.left() + 8.0, inner.center().y),
+                        14.0,
+                        pal.text_muted,
+                    );
+                    let retry_text = format!("{} Thử tải lại", lucide::REFRESH);
+                    let retry_w = ui.fonts(|f| {
+                        f.layout_no_wrap(
+                            retry_text.clone(),
+                            FontId::proportional(11.5),
+                            pal.link_text,
+                        )
+                        .size()
+                        .x
+                    });
+                    clip.text(
+                        Pos2::new(inner.right(), inner.center().y),
+                        egui::Align2::RIGHT_CENTER,
+                        retry_text,
+                        FontId::proportional(11.5),
+                        pal.link_text,
+                    );
+                    let status_clip = ui.painter().with_clip_rect(Rect::from_min_max(
+                        Pos2::new(inner.left() + 22.0, inner.top()),
+                        Pos2::new((inner.right() - retry_w - 8.0).max(inner.left() + 22.0), inner.bottom()),
+                    ));
+                    status_clip.text(
+                        Pos2::new(inner.left() + 22.0, inner.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        "Không tải được ảnh bìa",
+                        FontId::proportional(11.5),
+                        pal.text_muted,
+                    );
+                } else {
+                    clip.text(
+                        inner.center(),
+                        egui::Align2::CENTER_CENTER,
+                        format!("{} Tải lại ảnh bìa", lucide::REFRESH),
+                        FontId::proportional(11.5),
+                        pal.link_text,
+                    );
+                }
+                if resp
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Tải lại ảnh bìa")
+                    .clicked()
+                {
+                    action = Some(BubbleAction::RetryMediaFetch {
+                        key,
+                        url: b_url.to_string(),
+                    });
+                }
+                ui.add_space(8.0);
+                rendered_any_top = true;
+            }
         }
     }
 
-    let title_opt = title_opt.or_else(|| {
-        Some(msg.text.trim())
-            .filter(|s| !s.is_empty() && !s.starts_with('[') && Some(*s) != desc_opt)
-    });
+    let fallback_msg_title = if clean_title_raw.is_none() {
+        let msg_norm = normalize_oa_card_copy(msg.text.trim());
+        (!msg_norm.is_empty()
+            && !msg_norm.starts_with('[')
+            && Some(msg_norm.as_str()) != clean_desc_raw.as_deref())
+        .then_some(msg_norm)
+    } else {
+        None
+    };
 
-    if let Some(title) = title_opt {
+    let (headline_opt, body_desc_opt, primary_body_only) =
+        match (clean_title_raw.or(fallback_msg_title), clean_desc_raw) {
+            (Some(t), d) => (Some(t), d, false),
+            (None, Some(d)) => {
+                if !d.contains('\n') && d.chars().count() <= 140 {
+                    (Some(d), None, false)
+                } else {
+                    (None, Some(d), true)
+                }
+            }
+            (None, None) => (None, None, false),
+        };
+
+    if let Some(title) = headline_opt.as_deref() {
         let title_widget = egui::Label::new(
             RichText::new(truncate_chars(title, 140))
-                .size(14.0)
+                .size(13.8)
                 .color(text_col)
                 .strong(),
         )
@@ -3607,14 +3914,22 @@ fn render_oa_rich_card(
         rendered_any_top = true;
     }
 
-    if let Some(desc) = desc_opt.filter(|d| Some(*d) != title_opt) {
-        if title_opt.is_some() {
-            ui.add_space(3.0);
+    if let Some(desc) = body_desc_opt
+        .as_deref()
+        .filter(|d| Some(*d) != headline_opt.as_deref())
+    {
+        if headline_opt.is_some() {
+            ui.add_space(4.0);
         }
+        let (desc_size, desc_col) = if primary_body_only {
+            (13.2, text_col)
+        } else {
+            (12.6, meta_col)
+        };
         let desc_widget = egui::Label::new(
             RichText::new(truncate_chars(desc, 900))
-                .size(12.6)
-                .color(meta_col),
+                .size(desc_size)
+                .color(desc_col),
         )
         .wrap()
         .sense(if primary_url.is_some() {
@@ -3642,8 +3957,8 @@ fn render_oa_rich_card(
     };
 
     for (item_idx, item) in list_items.iter().enumerate() {
-        let item_title = item.title.trim();
-        let item_desc = item.description.trim();
+        let item_title = normalize_oa_card_copy(&item.title);
+        let item_desc = normalize_oa_card_copy(&item.description);
         let item_thumb = item
             .thumb
             .as_deref()
@@ -3679,7 +3994,7 @@ fn render_oa_rich_card(
                 if !item_title.is_empty() {
                     let lbl = ui.add(
                         egui::Label::new(
-                            RichText::new(truncate_chars(item_title, 110))
+                            RichText::new(truncate_chars(&item_title, 110))
                                 .size(13.0)
                                 .color(text_col)
                                 .strong(),
@@ -3705,7 +4020,7 @@ fn render_oa_rich_card(
                     ui.add_space(2.0);
                     let dlbl = ui.add(
                         egui::Label::new(
-                            RichText::new(truncate_chars(item_desc, 120))
+                            RichText::new(truncate_chars(&item_desc, 120))
                                 .size(11.8)
                                 .color(meta_col),
                         )
@@ -3738,64 +4053,105 @@ fn render_oa_rich_card(
                         tkey.clone(),
                         t_url.to_string(),
                     );
-                    if let Some(tex) = sticker_textures.get(&tkey) {
-                        crate::gui::mark_texture_used(&tkey);
-                        let [tw, th] = tex.size();
-                        if tw > 2 && th > 2 {
-                            let img = egui::Image::new(tex)
-                                .fit_to_exact_size(Vec2::splat(thumb_dim))
-                                .maintain_aspect_ratio(false)
-                                .uv(cover_uv(tw as f32, th as f32))
-                                .rounding(Rounding::same(6.0))
-                                .sense(if item_url.is_some() {
+                    let tex_valid = sticker_textures
+                        .get(&tkey)
+                        .filter(|tex| tex.size()[0] > 2 && tex.size()[1] > 2);
+                    let has_fail = failed_stickers.contains_key(&tkey);
+                    let item_exhausted =
+                        has_fail && crate::gui::is_sticker_fetch_exhausted(failed_stickers, &tkey);
+                    match classify_oa_banner_state(tex_valid.is_some(), has_fail, item_exhausted) {
+                        OaBannerState::Loaded => {
+                            if let Some(tex) = tex_valid {
+                                crate::gui::mark_texture_used(&tkey);
+                                let [tw, th] = tex.size();
+                                let img = egui::Image::new(tex)
+                                    .fit_to_exact_size(Vec2::splat(thumb_dim))
+                                    .maintain_aspect_ratio(false)
+                                    .uv(cover_uv(tw as f32, th as f32))
+                                    .rounding(Rounding::same(6.0))
+                                    .sense(if item_url.is_some() {
+                                        Sense::click()
+                                    } else {
+                                        Sense::hover()
+                                    });
+                                let r = ui.add(img);
+                                if let Some(u) = item_url {
+                                    let r = r
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text(u);
+                                    if r.clicked() {
+                                        let _ = open_external_url(u);
+                                    }
+                                    attach_url_copy_menu(&r, u);
+                                }
+                            }
+                        }
+                        OaBannerState::Loading => {
+                            let (r, resp) = ui.allocate_exact_size(
+                                Vec2::splat(thumb_dim),
+                                if item_url.is_some() {
                                     Sense::click()
                                 } else {
                                     Sense::hover()
-                                });
-                            let r = ui.add(img);
+                                },
+                            );
+                            ui.painter().rect_filled(
+                                r,
+                                Rounding::same(6.0),
+                                pal.bg_input_track,
+                            );
+                            ui.painter().rect_stroke(
+                                r,
+                                Rounding::same(6.0),
+                                Stroke::new(1.0_f32, pal.border),
+                            );
+                            draw_icon_image(ui.painter(), r.center(), 16.0, pal.text_muted);
                             if let Some(u) = item_url {
-                                let r = r
+                                let resp = resp
                                     .on_hover_cursor(CursorIcon::PointingHand)
                                     .on_hover_text(u);
-                                if r.clicked() {
+                                if resp.clicked() {
                                     let _ = open_external_url(u);
                                 }
-                                attach_url_copy_menu(&r, u);
                             }
                         }
-                    } else if !failed_stickers.contains_key(&tkey) {
-                        let (r, resp) = ui.allocate_exact_size(
-                            Vec2::splat(thumb_dim),
-                            if item_url.is_some() {
-                                Sense::click()
-                            } else {
-                                Sense::hover()
-                            },
-                        );
-                        ui.painter().rect_filled(
-                            r,
-                            Rounding::same(6.0),
-                            text_col.linear_multiply(0.06),
-                        );
-                        draw_icon_image(
-                            ui.painter(),
-                            r.center(),
-                            16.0,
-                            text_col.linear_multiply(0.35),
-                        );
-                        if let Some(u) = item_url {
-                            let resp = resp
+                        OaBannerState::Retrying | OaBannerState::Failed => {
+                            let (r, resp) =
+                                ui.allocate_exact_size(Vec2::splat(thumb_dim), Sense::click());
+                            ui.painter().rect_filled(
+                                r,
+                                Rounding::same(6.0),
+                                pal.bg_input_track,
+                            );
+                            ui.painter().rect_stroke(
+                                r,
+                                Rounding::same(6.0),
+                                Stroke::new(
+                                    1.0_f32,
+                                    if resp.hovered() {
+                                        pal.primary
+                                    } else {
+                                        pal.border
+                                    },
+                                ),
+                            );
+                            draw_icon_refresh(ui.painter(), r.center(), 15.0, pal.text_muted);
+                            if resp
                                 .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text(u);
-                            if resp.clicked() {
-                                let _ = open_external_url(u);
+                                .on_hover_text("Thử tải lại ảnh")
+                                .clicked()
+                            {
+                                action = Some(BubbleAction::RetryMediaFetch {
+                                    key: tkey,
+                                    url: t_url.to_string(),
+                                });
                             }
                         }
                     }
                 }
             }
         });
-        if let Some(u) = item_url {
+        if item_url.is_some() {
             let row_click = ui.interact(
                 row_resp.response.rect,
                 Id::new(("oa_item", &msg.id, msg.ts, item_idx)),
@@ -3805,10 +4161,9 @@ fn render_oa_rich_card(
                 ui.painter().rect_filled(
                     row_resp.response.rect.expand(2.0),
                     Rounding::same(6.0),
-                    pal.primary.linear_multiply(0.06),
+                    pal.bg_hover,
                 );
             }
-            let _ = u;
         }
         rendered_any_top = true;
     }
@@ -3819,6 +4174,9 @@ fn render_oa_rich_card(
         .filter(|b| !b.label.trim().is_empty())
         .collect();
     if !visible_buttons.is_empty() {
+        let first_openable_idx = visible_buttons
+            .iter()
+            .position(|b| resolve_oa_button_url(b, primary_url).is_some());
         if rendered_any_top {
             ui.add_space(7.0);
             render_oa_divider(ui, card_width, pal);
@@ -3837,39 +4195,84 @@ fn render_oa_rich_card(
             };
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                for btn in &visible_buttons {
-                    render_oa_action_button(ui, btn, primary_url, pal, btn_w);
+                for (btn_idx, btn) in visible_buttons.iter().enumerate() {
+                    let is_primary = first_openable_idx == Some(btn_idx);
+                    render_oa_action_button(ui, btn, primary_url, pal, btn_w, is_primary);
                 }
             });
         } else {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 5.0;
-                for btn in &visible_buttons {
-                    render_oa_action_button(ui, btn, primary_url, pal, Some(card_width));
+                for (btn_idx, btn) in visible_buttons.iter().enumerate() {
+                    let is_primary = first_openable_idx == Some(btn_idx);
+                    render_oa_action_button(ui, btn, primary_url, pal, Some(card_width), is_primary);
                 }
             });
         }
     } else if let Some(u) = primary_url {
-        ui.add_space(5.0);
-        let domain = extract_clean_domain(u);
-        let dom_label = if domain.is_empty() {
-            clean_display_url(u, 48)
+        if rendered_any_top {
+            ui.add_space(7.0);
+            render_oa_divider(ui, card_width, pal);
+            ui.add_space(6.0);
         } else {
-            format!("{} {}", lucide::EXTERNAL_LINK, domain)
+            ui.add_space(4.0);
+        }
+        let (frect, fresp) =
+            ui.allocate_exact_size(Vec2::new(card_width, 26.0_f32), Sense::click());
+        if fresp.hovered() {
+            ui.painter()
+                .rect_filled(frect, Rounding::same(6.0), pal.bg_hover);
+        }
+        let inner = frect.shrink2(Vec2::new(4.0, 0.0));
+        let fclip = ui.painter().with_clip_rect(inner);
+        let cta_label = if card_width >= 200.0 {
+            "Xem chi tiết"
+        } else {
+            "Chi tiết"
         };
-        let resp = ui
-            .add(
-                egui::Label::new(RichText::new(dom_label).size(12.0).color(pal.link_text))
-                    .wrap()
-                    .sense(Sense::click()),
-            )
+        let cta_w = ui.fonts(|f| {
+            f.layout_no_wrap(cta_label.to_string(), FontId::proportional(12.2), pal.link_text)
+                .size()
+                .x
+        });
+        fclip.text(
+            Pos2::new(inner.left(), inner.center().y),
+            egui::Align2::LEFT_CENTER,
+            cta_label,
+            FontId::proportional(12.2),
+            pal.link_text,
+        );
+        fclip.text(
+            Pos2::new(inner.right(), inner.center().y),
+            egui::Align2::RIGHT_CENTER,
+            lucide::EXTERNAL_LINK,
+            FontId::proportional(12.0),
+            pal.link_text,
+        );
+        let domain = extract_clean_domain(u);
+        let dom_space = inner.width() - cta_w - 28.0;
+        if dom_space >= 48.0 && !domain.is_empty() {
+            let dom_clip = ui.painter().with_clip_rect(Rect::from_min_max(
+                Pos2::new(inner.left() + cta_w + 10.0, inner.top()),
+                Pos2::new((inner.right() - 18.0).max(inner.left() + cta_w + 10.0), inner.bottom()),
+            ));
+            dom_clip.text(
+                Pos2::new(inner.right() - 18.0, inner.center().y),
+                egui::Align2::RIGHT_CENTER,
+                truncate_chars(&domain, 28).as_ref(),
+                FontId::proportional(11.5),
+                meta_col,
+            );
+        }
+        let fresp = fresp
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(u);
-        if resp.clicked() {
+        if fresp.clicked() {
             let _ = open_external_url(u);
         }
-        attach_url_copy_menu(&resp, u);
+        attach_url_copy_menu(&fresp, u);
     }
+    action
 }
 
 fn render_oa_action_button(
@@ -3878,42 +4281,34 @@ fn render_oa_action_button(
     fallback_url: Option<&str>,
     pal: &ThemePalette,
     full_width: Option<f32>,
+    is_primary: bool,
 ) {
     let label = truncate_chars(btn.label.trim(), 42);
-    let target_url = btn
-        .url
-        .as_deref()
-        .map(str::trim)
-        .filter(|u| is_openable_oa_url(u))
-        .or_else(|| {
-            if btn
-                .action
-                .as_deref()
-                .is_some_and(|a| a.eq_ignore_ascii_case("oa.open.url"))
-            {
-                fallback_url
-            } else {
-                None
-            }
-        });
+    let target_url = resolve_oa_button_url(btn, fallback_url);
 
-    let (fill, stroke_col, txt_col) = if target_url.is_some() {
+    let (fill, stroke, txt_col) = if target_url.is_some() && is_primary {
+        (pal.primary, Stroke::NONE, pal.primary_fg)
+    } else if target_url.is_some() {
         (
-            pal.primary,
-            pal.primary_hover.gamma_multiply(0.35),
-            pal.primary_fg,
+            pal.bg_elevated,
+            Stroke::new(1.0_f32, pal.border),
+            pal.text_primary,
         )
     } else {
-        (pal.bg_elevated, pal.border, pal.text_muted)
+        (
+            pal.bg_input_track,
+            Stroke::new(1.0_f32, pal.border),
+            pal.text_muted,
+        )
     };
     let mut widget = egui::Button::new(RichText::new(label.as_ref()).size(12.4).color(txt_col).strong())
         .fill(fill)
-        .stroke(Stroke::new(1.0_f32, stroke_col))
-        .rounding(Rounding::same(7.0));
+        .stroke(stroke)
+        .rounding(Rounding::same(8.0));
     if let Some(w) = full_width {
-        widget = widget.min_size(Vec2::new(w, 28.0));
+        widget = widget.min_size(Vec2::new(w.max(0.0), 30.0));
     } else {
-        widget = widget.min_size(Vec2::new(72.0, 28.0));
+        widget = widget.min_size(Vec2::new(72.0, 30.0));
     }
     let resp = ui.add(widget);
     if let Some(u) = target_url {

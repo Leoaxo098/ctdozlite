@@ -19,6 +19,7 @@ pub(super) enum ThreadFilter {
     Other,
     Direct,
     Groups,
+    Strangers,
 }
 
 impl ThreadFilter {
@@ -26,7 +27,7 @@ impl ThreadFilter {
         match self {
             Self::All => crate::chat::InboxTabFilter::AllOrPriority,
             Self::Other => crate::chat::InboxTabFilter::Other,
-            Self::Direct => crate::chat::InboxTabFilter::Direct,
+            Self::Direct | Self::Strangers => crate::chat::InboxTabFilter::Direct,
             Self::Groups => crate::chat::InboxTabFilter::Groups,
         }
     }

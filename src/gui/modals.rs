@@ -1934,8 +1934,11 @@ impl ZaloGuiApp {
                 // Đăng ký watch trước persist để sweep tick 2s không bỏ lỡ (#1260).
                 if opened.vanish.as_ref().is_some_and(|v| v.enabled()) {
                     if let Ok(mut watch) = VANISH_THREADS.lock() {
-                        if !watch.contains(&opened.id) {
-                            watch.push(opened.id.clone());
+                        if watch.0 == self.user_uin
+                            && watch.1 == self.active_account_epoch
+                            && !watch.2.contains(&opened.id)
+                        {
+                            watch.2.push(opened.id.clone());
                         }
                     }
                 }
@@ -2014,6 +2017,7 @@ impl ZaloGuiApp {
         let mut theme_switched = false;
         let mut trigger_sync = false;
         let mut trigger_phone_sync = false;
+        let mut trigger_resend_phone_sync = false;
         let mut apply_proxy_now = false;
         let mut clear_proxy_now = false;
         let mut spawn_multi_zalo = false;
@@ -2949,6 +2953,12 @@ impl ZaloGuiApp {
                                                     if crate::history_sync::PHONE_SYNC_RUNNING
                                                         .load(std::sync::atomic::Ordering::Relaxed)
                                                     {
+                                                        let live_snapshot = crate::sync_state::SyncSessionRegistry::global()
+                                                            .active_sync_id()
+                                                            .and_then(|sid| {
+                                                                crate::sync_state::SyncSessionRegistry::global()
+                                                                    .snapshot(&sid)
+                                                            });
                                                         let safe_prog = if self.phone_sync_progress.is_finite() {
                                                             self.phone_sync_progress.clamp(0.05, 1.0)
                                                         } else {
@@ -2961,19 +2971,138 @@ impl ZaloGuiApp {
                                                             &format!("Tiến độ đồng bộ: {pct}%"),
                                                             pal,
                                                         );
-                                                        ui.add_space(6.0);
-                                                        ui.label(
-                                                            RichText::new(&self.phone_sync_status)
-                                                                .color(pal.text_primary)
-                                                                .size(12.5),
-                                                        );
-                                                        ui.add_space(6.0);
-                                                        if settings_btn_danger(ui, "Dừng đồng bộ điện thoại", pal).clicked() {
-                                                            crate::history_sync::PHONE_SYNC_CANCEL.store(
-                                                                true,
-                                                                std::sync::atomic::Ordering::Relaxed,
+                                                        if let Some(snap) = live_snapshot.as_ref() {
+                                                            ui.add_space(6.0);
+                                                            let (step_label, step_color) = match &snap.step {
+                                                                crate::sync_state::SyncSessionStep::Idle
+                                                                | crate::sync_state::SyncSessionStep::Requested => (
+                                                                    "Đang gửi yêu cầu đồng bộ tới điện thoại…".to_string(),
+                                                                    pal.primary_hover,
+                                                                ),
+                                                                crate::sync_state::SyncSessionStep::WaitingConfirm => (
+                                                                    "Đang chờ xác nhận trên điện thoại — mở Zalo và bấm 'Đồng bộ ngay'".to_string(),
+                                                                    pal.warning,
+                                                                ),
+                                                                crate::sync_state::SyncSessionStep::Preparing => (
+                                                                    "Điện thoại đã xác nhận — đang chuẩn bị dữ liệu đồng bộ…".to_string(),
+                                                                    pal.primary_hover,
+                                                                ),
+                                                                crate::sync_state::SyncSessionStep::ReceivingBackup => (
+                                                                    "Đang nhận và giải mã gói tin nhắn từ điện thoại…".to_string(),
+                                                                    pal.accent_online,
+                                                                ),
+                                                                crate::sync_state::SyncSessionStep::Fulfilled => (
+                                                                    "Đã nhận đủ gói dữ liệu từ điện thoại — đang lưu trữ…".to_string(),
+                                                                    pal.accent_online,
+                                                                ),
+                                                                crate::sync_state::SyncSessionStep::FallbackV1 => (
+                                                                    "Đang chuyển sang đồng bộ dự phòng Sync V1…".to_string(),
+                                                                    pal.warning,
+                                                                ),
+                                                                crate::sync_state::SyncSessionStep::Cancelled => (
+                                                                    "Đang hủy phiên đồng bộ…".to_string(),
+                                                                    pal.text_secondary,
+                                                                ),
+                                                                crate::sync_state::SyncSessionStep::Rejected => (
+                                                                    "Điện thoại đã từ chối yêu cầu đồng bộ.".to_string(),
+                                                                    pal.danger_text,
+                                                                ),
+                                                                crate::sync_state::SyncSessionStep::Failed(reason) => (
+                                                                    sync_failure_reason_label(reason),
+                                                                    pal.danger_text,
+                                                                ),
+                                                                crate::sync_state::SyncSessionStep::Released => (
+                                                                    "Đang hoàn tất phiên đồng bộ…".to_string(),
+                                                                    pal.text_secondary,
+                                                                ),
+                                                            };
+                                                            ui.label(
+                                                                RichText::new(step_label)
+                                                                    .color(step_color)
+                                                                    .size(12.5)
+                                                                    .strong(),
+                                                            );
+                                                            if snap.mobile_idle {
+                                                                ui.add_space(3.0);
+                                                                ui.label(
+                                                                    RichText::new(
+                                                                        "⏸ Điện thoại đang tạm nghỉ — giữ kết nối và tự tiếp tục khi điện thoại hoạt động lại…",
+                                                                    )
+                                                                    .color(pal.warning)
+                                                                    .size(12.0),
+                                                                );
+                                                            } else if matches!(
+                                                                snap.step,
+                                                                crate::sync_state::SyncSessionStep::Preparing
+                                                                    | crate::sync_state::SyncSessionStep::ReceivingBackup
+                                                            ) {
+                                                                ui.add_space(3.0);
+                                                                ui.label(
+                                                                    RichText::new("▶ Điện thoại đang hoạt động")
+                                                                        .color(pal.accent_online)
+                                                                        .size(11.8),
+                                                                );
+                                                            }
+                                                            if snap.received_batches > 0
+                                                                || snap.total_batches.is_some()
+                                                                || snap.imported_messages > 0
+                                                            {
+                                                                let batch_text = match snap.total_batches {
+                                                                    Some(total) if total > 0 => {
+                                                                        format!("Gói dữ liệu: {}/{}", snap.received_batches, total)
+                                                                    }
+                                                                    _ if snap.received_batches > 0 => {
+                                                                        format!("Đã nhận {} gói dữ liệu", snap.received_batches)
+                                                                    }
+                                                                    _ => String::new(),
+                                                                };
+                                                                let msg_text = if snap.imported_messages > 0 {
+                                                                    format!("Đã nhập {} tin nhắn", snap.imported_messages)
+                                                                } else {
+                                                                    String::new()
+                                                                };
+                                                                let detail = match (batch_text.is_empty(), msg_text.is_empty()) {
+                                                                    (false, false) => format!("{batch_text} · {msg_text}"),
+                                                                    (false, true) => batch_text,
+                                                                    (true, false) => msg_text,
+                                                                    (true, true) => String::new(),
+                                                                };
+                                                                if !detail.is_empty() {
+                                                                    ui.add_space(3.0);
+                                                                    ui.label(
+                                                                        RichText::new(detail)
+                                                                            .color(pal.text_secondary)
+                                                                            .size(12.0),
+                                                                    );
+                                                                }
+                                                            }
+                                                        }
+                                                        if !self.phone_sync_status.is_empty() {
+                                                            ui.add_space(4.0);
+                                                            ui.label(
+                                                                RichText::new(&self.phone_sync_status)
+                                                                    .color(pal.text_primary)
+                                                                    .size(12.2),
                                                             );
                                                         }
+                                                        ui.add_space(8.0);
+                                                        ui.horizontal(|ui| {
+                                                            if settings_btn_secondary(
+                                                                ui,
+                                                                format!("{} Gửi lại yêu cầu", lucide::REFRESH),
+                                                                pal,
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                trigger_resend_phone_sync = true;
+                                                            }
+                                                            if settings_btn_danger(ui, "Dừng đồng bộ điện thoại", pal).clicked() {
+                                                                crate::history_sync::PHONE_SYNC_CANCEL.store(
+                                                                    true,
+                                                                    std::sync::atomic::Ordering::Relaxed,
+                                                                );
+                                                            }
+                                                        });
                                                     } else {
                                                         if settings_btn_primary(
                                                             ui,
@@ -2986,9 +3115,28 @@ impl ZaloGuiApp {
                                                         }
                                                         if !self.phone_sync_status.is_empty() {
                                                             ui.add_space(6.0);
+                                                            let status_color = match self.phone_sync_last_report.as_ref() {
+                                                                Some(rep)
+                                                                    if rep.failure_reason.is_some()
+                                                                        || rep.error.is_some() =>
+                                                                {
+                                                                    pal.danger_text
+                                                                }
+                                                                Some(rep) if !rep.warnings.is_empty() => pal.warning,
+                                                                Some(rep)
+                                                                    if matches!(
+                                                                        rep.protocol,
+                                                                        crate::history_sync::PhoneSyncProtocol::V2
+                                                                            | crate::history_sync::PhoneSyncProtocol::V1
+                                                                    ) =>
+                                                                {
+                                                                    pal.accent_online
+                                                                }
+                                                                _ => pal.text_secondary,
+                                                            };
                                                             ui.label(
                                                                 RichText::new(&self.phone_sync_status)
-                                                                    .color(pal.text_secondary)
+                                                                    .color(status_color)
                                                                     .size(12.0),
                                                             );
                                                         }
@@ -5518,6 +5666,7 @@ impl ZaloGuiApp {
         if trigger_phone_sync {
             self.phone_sync_progress = 0.05;
             self.phone_sync_status = "📲 Đang gửi yêu cầu đồng bộ tin nhắn tới điện thoại…".into();
+            self.phone_sync_last_report = None;
             let threads = self.threads.clone();
             if let Some(tx) = WORKER_TX.get() {
                 let _ = tx.send(WorkerCmd::SyncPhoneMessages {
@@ -5526,6 +5675,22 @@ impl ZaloGuiApp {
                 });
             }
             self.show_toast("📲 Đang yêu cầu đồng bộ tin nhắn từ điện thoại…");
+            ctx.request_repaint();
+        }
+        if trigger_resend_phone_sync {
+            let threads = self.threads.clone();
+            if WORKER_TX
+                .get()
+                .is_some_and(|tx| tx.send(WorkerCmd::ResendPhoneSyncRequest { threads }).is_ok())
+            {
+                self.phone_sync_progress = 0.05;
+                self.phone_sync_status =
+                    "📲 Đang gửi lại yêu cầu đồng bộ tin nhắn tới điện thoại…".into();
+                self.phone_sync_last_report = None;
+                self.show_toast("📲 Đang gửi lại yêu cầu đồng bộ tới điện thoại…");
+            } else {
+                self.show_toast("⚠️ Tiến trình nền không khả dụng — không thể gửi lại yêu cầu đồng bộ");
+            }
             ctx.request_repaint();
         }
         if apply_proxy_now {
@@ -9980,49 +10145,59 @@ impl ZaloGuiApp {
         &mut self,
         ui: &mut egui::Ui,
         pal: &ThemePalette,
+        saved: &[crate::account_manager::AccountProfile],
+        max_width: f32,
+        inline_in_pane: bool,
     ) {
-        let saved = crate::account_manager::list_saved_accounts(&self.user_uin);
         if saved.is_empty() {
             return;
         }
 
-        ui.add_space(16.0);
+        let content_w = max_width.max(180.0);
         let mut switch_to_uin: Option<String> = None;
         let mut delete_uin: Option<String> = None;
 
-        egui::Frame::none()
-            .fill(pal.bg_elevated)
-            .rounding(Rounding::same(14.0))
-            .stroke(Stroke::new(1.0_f32, pal.border))
-            .inner_margin(Margin::symmetric(20.0, 16.0))
-            .show(ui, |ui| {
-                ui.set_width(376.0);
-                ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                    ui.label(
-                        RichText::new("Tài khoản đã lưu trên thiết bị")
-                            .size(13.2)
-                            .color(pal.text_primary)
-                            .strong(),
-                    );
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new("Chọn để đăng nhập nhanh không cần quét lại mã QR")
+        let mut render_inner = |ui: &mut egui::Ui, row_area_w: f32| {
+            ui.set_width(row_area_w);
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                ui.label(
+                    RichText::new("Tài khoản đã lưu")
+                        .font(FontId::new(12.5, crate::gui::theme::font_family_semibold()))
+                        .color(pal.text_primary),
+                );
+                ui.add_space(2.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("Chọn để đăng nhập nhanh không cần quét QR")
                             .size(11.5)
-                            .color(pal.text_secondary),
-                    );
-                    ui.add_space(10.0);
+                            .color(pal.text_muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(10.0);
 
-                    for acc in &saved {
+                let compact_btn = row_area_w < 305.0;
+                let max_chars = if row_area_w < 280.0 {
+                    13
+                } else if row_area_w < 330.0 {
+                    17
+                } else {
+                    22
+                };
+
+                let mut render_rows = |ui: &mut egui::Ui| {
+                    for (idx, acc) in saved.iter().enumerate() {
                         egui::Frame::none()
                             .fill(pal.bg_input)
-                            .rounding(Rounding::same(10.0))
+                            .rounding(Rounding::same(8.0))
                             .stroke(Stroke::new(1.0_f32, pal.border))
-                            .inner_margin(Margin::symmetric(10.0, 8.0))
+                            .inner_margin(Margin::symmetric(12.0, 10.0))
                             .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
+                                ui.set_width((row_area_w - 26.0).max(140.0));
                                 ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
                                     let (av_r, _) = ui.allocate_exact_size(
-                                        Vec2::splat(36.0),
+                                        Vec2::splat(34.0),
                                         Sense::hover(),
                                     );
                                     let disp_name = &acc.display_name;
@@ -10034,44 +10209,65 @@ impl ZaloGuiApp {
                                     paint_user_avatar(
                                         ui.painter(),
                                         av_r.center(),
-                                        18.0,
+                                        17.0,
                                         disp_name,
                                         false,
                                         av_opt,
                                         &self.sticker_textures,
                                         &mut self.loading_stickers,
                                     );
-                                    ui.add_space(6.0);
+                                    ui.add_space(10.0);
                                     ui.vertical(|ui| {
                                         ui.label(
-                                            RichText::new(truncate_chars(disp_name, 22))
-                                                .size(13.0)
+                                            RichText::new(truncate_chars(disp_name, max_chars))
+                                                .size(12.8)
                                                 .color(pal.text_primary)
                                                 .strong(),
                                         );
                                         ui.label(
-                                            RichText::new(acc.subtitle())
-                                                .size(11.0)
-                                                .color(pal.text_muted),
+                                            RichText::new(truncate_chars(
+                                                &acc.subtitle(),
+                                                max_chars + 2,
+                                            ))
+                                            .size(11.0)
+                                            .color(pal.text_muted),
                                         );
                                     });
                                     ui.with_layout(
                                         Layout::right_to_left(Align::Center),
                                         |ui| {
-                                            let del_btn = egui::Button::new(
-                                                RichText::new("🗑")
-                                                    .size(12.0)
-                                                    .color(pal.danger_text),
-                                            )
-                                            .fill(pal.soft_tint(pal.danger))
-                                            .stroke(Stroke::new(
-                                                0.8_f32,
-                                                pal.soft_stroke(pal.danger),
-                                            ))
-                                            .rounding(Rounding::same(6.0))
-                                            .min_size(Vec2::new(28.0, 28.0));
-                                            if ui
-                                                .add(del_btn)
+                                            ui.spacing_mut().item_spacing.x = 0.0;
+                                            let (del_rect, del_resp) = ui.allocate_exact_size(
+                                                Vec2::splat(30.0),
+                                                Sense::click(),
+                                            );
+                                            if del_resp.hovered() {
+                                                ui.painter().rect_filled(
+                                                    del_rect,
+                                                    Rounding::same(6.0),
+                                                    pal.soft_tint(pal.danger),
+                                                );
+                                                ui.painter().rect_stroke(
+                                                    del_rect,
+                                                    Rounding::same(6.0),
+                                                    Stroke::new(
+                                                        1.0_f32,
+                                                        pal.soft_stroke(pal.danger),
+                                                    ),
+                                                );
+                                            }
+                                            ui.painter().text(
+                                                del_rect.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                lucide::TRASH_2,
+                                                FontId::proportional(13.5),
+                                                if del_resp.hovered() {
+                                                    pal.danger_text
+                                                } else {
+                                                    pal.text_muted
+                                                },
+                                            );
+                                            if del_resp
                                                 .on_hover_cursor(CursorIcon::PointingHand)
                                                 .on_hover_text("Xóa tài khoản này khỏi thiết bị")
                                                 .clicked()
@@ -10079,15 +10275,24 @@ impl ZaloGuiApp {
                                                 delete_uin = Some(acc.uin.clone());
                                             }
 
+                                            ui.add_space(8.0);
+
                                             let login_btn = egui::Button::new(
-                                                RichText::new("Đăng nhập")
-                                                    .size(12.0)
-                                                    .color(pal.primary_fg)
-                                                    .strong(),
+                                                RichText::new(if compact_btn {
+                                                    "Mở"
+                                                } else {
+                                                    "Đăng nhập"
+                                                })
+                                                .size(12.0)
+                                                .color(pal.primary_fg)
+                                                .strong(),
                                             )
                                             .fill(pal.primary)
                                             .rounding(Rounding::same(6.0))
-                                            .min_size(Vec2::new(82.0, 28.0));
+                                            .min_size(Vec2::new(
+                                                if compact_btn { 54.0 } else { 82.0 },
+                                                30.0,
+                                            ));
                                             if ui
                                                 .add(login_btn)
                                                 .on_hover_cursor(CursorIcon::PointingHand)
@@ -10100,10 +10305,39 @@ impl ZaloGuiApp {
                                     );
                                 });
                             });
-                        ui.add_space(6.0);
+                        if idx + 1 < saved.len() {
+                            ui.add_space(6.0);
+                        }
                     }
-                });
+                };
+
+                if saved.len() > 3 {
+                    egui::ScrollArea::vertical()
+                        .id_salt("login_saved_accounts_scroll")
+                        .max_height(216.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            render_rows(ui);
+                        });
+                } else {
+                    render_rows(ui);
+                }
             });
+        };
+
+        if inline_in_pane {
+            render_inner(ui, content_w);
+        } else {
+            ui.add_space(16.0);
+            egui::Frame::none()
+                .fill(pal.bg_elevated)
+                .rounding(Rounding::same(12.0))
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .inner_margin(Margin::symmetric(16.0, 14.0))
+                .show(ui, |ui| {
+                    render_inner(ui, (content_w - 32.0).max(160.0));
+                });
+        }
 
         if let Some(target_uin) = switch_to_uin {
             self.pending_add_account_uin = None;
