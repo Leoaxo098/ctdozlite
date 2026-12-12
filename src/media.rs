@@ -1011,10 +1011,18 @@ pub const VIDEO_TX_INTERVAL_MS: u64 = 41;
 /// Receiver-estimated max video bitrate advertised via RTCP REMB.
 pub const VIDEO_REMB_BITRATE_BPS: u32 = 2_500_000;
 
-/// Build a 12-byte-header RTP v2 packet.
-fn build_rtp_packet(pt: u8, marker: bool, seq: u16, ts: u32, ssrc: u32, payload: &[u8]) -> Vec<u8> {
-    let mut p = Vec::with_capacity(12 + payload.len());
-    p.push(0x80);
+/// Build an RTP v2 packet carrying an RFC 5285 transport-wide sequence extension.
+pub fn build_rtp_packet_with_twcc(
+    pt: u8,
+    marker: bool,
+    seq: u16,
+    ts: u32,
+    ssrc: u32,
+    twcc_seq: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut p = Vec::with_capacity(20 + payload.len());
+    p.push(0x90);
     p.push(if marker { 0x80 | pt } else { pt });
     p.extend_from_slice(&seq.to_be_bytes());
     p.extend_from_slice(&ts.to_be_bytes());
@@ -1889,6 +1897,15 @@ impl SrtpContext {
 }
 
 pub(crate) type VideoFrameTx = crate::gui::GuiTx;
+
+fn emit_sticker_image_failed(gui_tx: &Option<VideoFrameTx>, key: String) {
+    if let Some(tx) = gui_tx {
+        let _ = tx.send(crate::gui::GuiEvent::StickerImageFailed {
+            key,
+            permanent: false,
+        });
+    }
+}
 
 /// Result counters of every UDP send. They used to be dropped silently (`let _ = try_send_to`) while the
 /// RTP sequence number still advanced. The peer's RTCP reported ~78% loss of our audio and video, in
@@ -2893,8 +2910,8 @@ fn run_media_loop(
         if let Some(t) = last_primary_vid_rx {
             if t.elapsed() >= Duration::from_millis(1800) {
                 last_primary_vid_rx = None;
-                video_ingress.reset();
-                h264_queue.reset();
+                primary_video_ingress.reset();
+                primary_video_queue.reset();
                 let pri_key = if slot_idx == 0 {
                     "call_remote_video".to_string()
                 } else {
@@ -3027,6 +3044,7 @@ fn run_native_h264_decoder(
         };
         match decoder.decode(&au) {
             Ok(Some(frame)) => {
+                decoded_count += 1;
                 let image = eframe::egui::ColorImage::from_rgba_unmultiplied(
                     [frame.width, frame.height], &frame.rgba,
                 );
