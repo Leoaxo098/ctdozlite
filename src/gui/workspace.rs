@@ -382,6 +382,7 @@ impl ZaloGuiApp {
                     {
                         self.profile_menu_open = !self.profile_menu_open;
                         if self.profile_menu_open {
+                            self.sync_popover_open = false;
                             self.refresh_account_menu_accounts();
                         }
                     }
@@ -626,51 +627,116 @@ impl ZaloGuiApp {
                     let rem_h = (ui.available_height() - 100.0).max(12.0);
                     ui.add_space(rem_h);
 
-                    // Bottom Action 1: Background Sync Indicator Icon
+                    // Bottom Action 1: Sync Center Popover Trigger
                     let (sync_rect, sync_resp) =
                         ui.allocate_exact_size(Vec2::new(40.0, 40.0), Sense::click());
-                    if sync_resp.hovered() {
+                    self.sync_btn_rect = Some(sync_rect);
+                    let phone_busy = crate::history_sync::PHONE_SYNC_RUNNING
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                    let history_busy = crate::history_sync::RUNNING
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                    let sync_busy = phone_busy || history_busy;
+                    if sync_busy {
+                        ctx.request_repaint_after(Duration::from_millis(120));
+                    }
+                    if self.sync_popover_open {
+                        ui.painter().rect_filled(
+                            sync_rect,
+                            Rounding::same(11.0),
+                            pal.primary.linear_multiply(0.18),
+                        );
+                        let pill = Rect::from_min_size(
+                            Pos2::new(sync_rect.left() - 6.0, sync_rect.center().y - 10.0),
+                            Vec2::new(3.5, 20.0),
+                        );
+                        ui.painter()
+                            .rect_filled(pill, Rounding::same(2.0), pal.primary);
+                    } else if sync_resp.hovered() {
                         ui.painter()
                             .rect_filled(sync_rect, Rounding::same(11.0), pal.bg_hover);
                     }
-                    let sync_busy =
-                        self.phone_sync_progress > 0.0 && self.phone_sync_progress < 1.0;
+                    if phone_busy {
+                        let ring_center = sync_rect.center();
+                        let ring_radius = 15.5_f32;
+                        ui.painter().circle_stroke(
+                            ring_center,
+                            ring_radius,
+                            Stroke::new(2.0_f32, pal.border),
+                        );
+                        let prog = clamp_progress_fraction(self.phone_sync_progress).max(0.05);
+                        const RING_SEGMENTS: usize = 24;
+                        let active_segs =
+                            ((prog * RING_SEGMENTS as f32).ceil() as usize).clamp(1, 24);
+                        let pts: Vec<Pos2> = (0..=active_segs)
+                            .map(|i| {
+                                let angle = -std::f32::consts::FRAC_PI_2
+                                    + std::f32::consts::TAU * (i as f32 / RING_SEGMENTS as f32);
+                                Pos2::new(
+                                    ring_center.x + ring_radius * angle.cos(),
+                                    ring_center.y + ring_radius * angle.sin(),
+                                )
+                            })
+                            .collect();
+                        ui.painter().add(egui::Shape::line(
+                            pts,
+                            Stroke::new(2.2_f32, pal.primary),
+                        ));
+                    }
                     draw_icon_refresh(
                         ui.painter(),
                         sync_rect.center(),
                         17.0,
-                        if sync_busy || sync_resp.hovered() {
+                        if self.sync_popover_open || sync_busy || sync_resp.hovered() {
                             pal.primary_hover
                         } else {
                             pal.text_secondary
                         },
                     );
-                    if sync_busy {
+                    let (has_sync_err, has_sync_warn) =
+                        sync_report_has_issue(self.phone_sync_last_report.as_ref());
+                    let badge_col = if sync_busy {
+                        Some(pal.accent_online)
+                    } else if has_sync_err {
+                        Some(pal.danger)
+                    } else if has_sync_warn {
+                        Some(pal.warning)
+                    } else {
+                        None
+                    };
+                    if let Some(dot_col) = badge_col {
                         ui.painter().circle_filled(
-                            Pos2::new(sync_rect.right() - 9.0, sync_rect.top() + 9.0),
-                            3.0,
-                            pal.primary,
+                            Pos2::new(sync_rect.right() - 8.5, sync_rect.top() + 8.5),
+                            3.5,
+                            dot_col,
                         );
                     }
+                    let live_snap = if phone_busy {
+                        crate::sync_state::SyncSessionRegistry::global()
+                            .active_sync_id()
+                            .and_then(|sid| {
+                                crate::sync_state::SyncSessionRegistry::global().snapshot(&sid)
+                            })
+                    } else {
+                        None
+                    };
+                    let sync_tip = sync_sidebar_tooltip(
+                        phone_busy,
+                        history_busy,
+                        self.phone_sync_progress,
+                        &self.phone_sync_status,
+                        live_snap.as_ref(),
+                        self.phone_sync_last_report.as_ref(),
+                    );
                     if sync_resp
                         .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(format!(
-                            "📲 Đồng bộ tin nhắn từ điện thoại & Làm mới (Bấm để đồng bộ) · {}",
-                            self.status_msg
-                        ))
+                        .on_hover_text(sync_tip)
                         .clicked()
                     {
-                        self.phone_sync_progress = 0.05;
-                        self.phone_sync_status =
-                            "📲 Đang gửi yêu cầu đồng bộ tin nhắn tới điện thoại…".into();
-                        let threads = self.threads.clone();
-                        if let Some(tx) = WORKER_TX.get() {
-                            let _ = tx.send(WorkerCmd::SyncPhoneMessages {
-                                threads,
-                                send_phone_prompt: true,
-                            });
+                        self.sync_popover_open = !self.sync_popover_open;
+                        if self.sync_popover_open {
+                            self.profile_menu_open = false;
                         }
-                        self.show_toast("📲 Đang gửi yêu cầu đồng bộ tin nhắn tới điện thoại…");
+                        ctx.request_repaint();
                     }
 
                     ui.add_space(6.0);
@@ -732,6 +798,7 @@ impl ZaloGuiApp {
                     {
                         self.settings_modal_open = !self.settings_modal_open;
                         if self.settings_modal_open {
+                            self.sync_popover_open = false;
                             if has_upd_badge {
                                 self.settings_tab = SettingsTab::Update;
                             }
@@ -745,6 +812,7 @@ impl ZaloGuiApp {
         if self.contacts_view_open {
             self.render_contacts_page(ctx, pal);
             self.render_profile_popover(ctx, pal);
+            self.render_sync_popover(ctx, pal);
             self.render_wipe_confirm(ctx, pal);
             self.render_logout_confirm(ctx, pal);
             self.render_toast_overlay(ctx, pal);
@@ -763,6 +831,7 @@ impl ZaloGuiApp {
         if self.feed_modal_open {
             self.render_feed_page(ctx, pal);
             self.render_profile_popover(ctx, pal);
+            self.render_sync_popover(ctx, pal);
             self.render_wipe_confirm(ctx, pal);
             self.render_logout_confirm(ctx, pal);
             self.render_toast_overlay(ctx, pal);
@@ -7792,6 +7861,7 @@ impl ZaloGuiApp {
                                             let vanish_now_ms =
                                                 crate::login::unix_now().saturating_mul(1000);
                                             let any_chat_modal_open = self.settings_modal_open
+                                                || self.sync_popover_open
                                                 || self.phone_modal_open
                                                 || self.update_modal_open
                                                 || self.feed_modal_open
@@ -10114,6 +10184,7 @@ impl ZaloGuiApp {
             });
 
         self.render_profile_popover(ctx, pal);
+        self.render_sync_popover(ctx, pal);
         self.render_wipe_confirm(ctx, pal);
         self.render_logout_confirm(ctx, pal);
         self.render_toast_overlay(ctx, pal);

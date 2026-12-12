@@ -50,7 +50,10 @@ use poll_card::*;
 use stickers::*;
 use theme::*;
 pub use crate::media::run_bounded_pipe_command;
-pub use modals::{clamp_progress_fraction, image_viewer_fetch_exhausted, toast_has_leading_icon};
+pub use modals::{
+    call_bottom_panel_height, clamp_progress_fraction, compute_call_incoming_columns,
+    compute_call_top_bar_layout, image_viewer_fetch_exhausted, toast_has_leading_icon,
+};
 pub use theme::{clickable_row_with_bg, emoji_to_tex_key, load_app_icon, lucide, REACTION_LIST};
 pub use worker::WorkerCmd;
 #[cfg(windows)]
@@ -1299,6 +1302,75 @@ pub enum GuiEvent {
     LockWatchdogTick,
     /// Worker completed credential wipe and session teardown after forgot-passcode sign-out.
     ForgotLockSignedOut,
+}
+
+/// Returns `(has_error, has_warning)` from the latest completed phone sync report.
+pub fn sync_report_has_issue(report: Option<&crate::history_sync::PhoneSyncReport>) -> (bool, bool) {
+    match report {
+        Some(rep) if rep.failure_reason.is_some() || rep.error.is_some() => (true, false),
+        Some(rep) if !rep.warnings.is_empty() => (false, true),
+        _ => (false, false),
+    }
+}
+
+/// Builds a concise, live hover tooltip for the sidebar Sync Center button.
+pub fn sync_sidebar_tooltip(
+    phone_busy: bool,
+    history_busy: bool,
+    phone_progress: f32,
+    phone_status: &str,
+    snapshot: Option<&crate::sync_state::SyncProgressSnapshot>,
+    report: Option<&crate::history_sync::PhoneSyncReport>,
+) -> String {
+    if phone_busy {
+        let safe_prog = clamp_progress_fraction(phone_progress);
+        let pct = (safe_prog * 100.0).round() as u32;
+        if let Some(snap) = snapshot {
+            let batches = match snap.total_batches {
+                Some(total) if total > 0 => format!("Gói {}/{}", snap.received_batches, total),
+                _ if snap.received_batches > 0 => format!("{} gói", snap.received_batches),
+                _ => "Đang chờ gói".to_string(),
+            };
+            let state = match &snap.step {
+                crate::sync_state::SyncSessionStep::WaitingConfirm => {
+                    "Đang chờ xác nhận trên điện thoại"
+                }
+                crate::sync_state::SyncSessionStep::Preparing => {
+                    "Điện thoại đang chuẩn bị dữ liệu"
+                }
+                crate::sync_state::SyncSessionStep::ReceivingBackup => "Đang nhận dữ liệu",
+                crate::sync_state::SyncSessionStep::Fulfilled => "Đang lưu vào cơ sở dữ liệu",
+                crate::sync_state::SyncSessionStep::FallbackV1 => "Đang dùng Sync V1 dự phòng",
+                _ => "Đang đồng bộ từ điện thoại",
+            };
+            if snap.imported_messages > 0 {
+                return format!(
+                    "Trung tâm đồng bộ · {pct}% · {state} ({batches} · +{} tin)",
+                    snap.imported_messages
+                );
+            }
+            return format!("Trung tâm đồng bộ · {pct}% · {state} ({batches})");
+        }
+        if !phone_status.trim().is_empty() {
+            return format!("Trung tâm đồng bộ · {pct}% · {}", phone_status.trim());
+        }
+        return format!("Trung tâm đồng bộ · Đang đồng bộ điện thoại ({pct}%)");
+    }
+    if history_busy {
+        return "Trung tâm đồng bộ · Đang đồng bộ lịch sử Nhóm & Cloud…".to_string();
+    }
+    let (has_err, has_warn) = sync_report_has_issue(report);
+    if !phone_status.trim().is_empty() {
+        let prefix = if has_err {
+            "Đồng bộ gần nhất gặp lỗi"
+        } else if has_warn {
+            "Đồng bộ gần nhất có cảnh báo"
+        } else {
+            "Trung tâm đồng bộ"
+        };
+        return format!("{prefix} · {} (Bấm để mở)", phone_status.trim());
+    }
+    "Trung tâm đồng bộ (Điện thoại, Nhóm & Cloud)".to_string()
 }
 
 /// Maps a typed [`crate::sync_state::SyncFailureReason`] to a concise Vietnamese diagnostic string.
@@ -2553,6 +2625,8 @@ pub struct ZaloGuiApp {
     llm_test_result: Option<String>,
     llm_test_pending: bool,
     profile_menu_open: bool,
+    sync_popover_open: bool,
+    sync_btn_rect: Option<Rect>,
     /// "Xoá dữ liệu tin nhắn cục bộ" is pending confirmation (#21).
     wipe_confirm_open: bool,
     /// "Đăng xuất" is pending confirmation (#130).
@@ -3064,6 +3138,8 @@ impl ZaloGuiApp {
             llm_test_result: None,
             llm_test_pending: false,
             profile_menu_open: false,
+            sync_popover_open: false,
+            sync_btn_rect: None,
             wipe_confirm_open: false,
             logout_confirm_open: false,
             toast_notice: None,
@@ -4483,6 +4559,8 @@ impl ZaloGuiApp {
         self.feed_modal_open = false;
         self.saved_modal_open = false;
         self.profile_menu_open = false;
+        self.sync_popover_open = false;
+        self.sync_btn_rect = None;
         self.wipe_confirm_open = false;
         self.logout_confirm_open = false;
         self.phone_modal_open = false;

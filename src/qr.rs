@@ -135,42 +135,93 @@ pub fn signed_query(params: &Map<String, Value>, tag: &str) -> String {
     pairs.join("&")
 }
 
+/// Returns ordered, deduplicated HTTPS auth hosts to try for QR login.
+pub fn qr_auth_candidates(domains: &crate::session::Domains) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in [
+        domains.auth.as_str(),
+        domains.wpa_chat.as_str(),
+        crate::endpoints::AUTH,
+        crate::endpoints::WPA_CHAT,
+    ] {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.starts_with("https://") && !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+/// Formats a QR network/transport failure with redacted credentials and an actionable Vietnamese hint.
+pub fn format_qr_transport_error(err: &anyhow::Error) -> String {
+    let detail = crate::session::format_transport_error(err);
+    format!(
+        "Không thể kết nối máy chủ đăng nhập Zalo ({detail}). Hãy kiểm tra kết nối mạng, Proxy/VPN hoặc tường lửa."
+    )
+}
+
 /// Ask the server for a QR ticket.
 ///
 /// `self_g = 1` returns the payload so we can render the code ourselves; the server
 /// accepted it live on 2026-10-20 even though its own `self_g` flag is `0`.
 pub async fn request_qr(s: &Session, language: &str) -> Result<QrLogin> {
     let params = req_qr_params(s, language, 1);
-    let url = format!(
-        "{}/api/login/reqqr?{}",
-        s.domains.auth,
-        signed_query(&params, TAG)
-    );
+    let query = signed_query(&params, TAG);
+    let candidates = qr_auth_candidates(&s.domains);
+    let last_idx = candidates.len().saturating_sub(1);
+    let mut last_err: Option<anyhow::Error> = None;
 
-    let (status, text, _) = get_raw(s, &url).await?;
-    if status != 200 {
-        bail!("reqqr: HTTP {status}: {}", crate::session::truncate(&text, 200));
-    }
-    let v: Value = serde_json::from_str(&text)
-        .map_err(|e| anyhow::anyhow!("reqqr: không phải JSON ({e}): {}", crate::session::truncate(&text, 200)))?;
-    let code = v.get("error_code").and_then(Value::as_i64).unwrap_or(0);
-    if code != 0 {
-        let msg = v.get("error_message").and_then(Value::as_str).unwrap_or("");
-        if code == 18012 {
-            let time_left_ms = v
-                .get("data")
-                .and_then(|d| d.get("time_left"))
-                .and_then(Value::as_u64)
-                .unwrap_or(45_000);
-            let secs = ((time_left_ms + 999) / 1000).max(1);
-            bail!("reqqr: server error 18012 (chờ {secs}s): Quá nhiều yêu cầu tạo mã QR, vui lòng đợi {secs} giây rồi thử lại");
+    for (idx, host) in candidates.iter().enumerate() {
+        let url = format!("{host}/api/login/reqqr?{query}");
+        let has_next = idx < last_idx;
+        let (status, text, _) = match get_raw(s, &url).await {
+            Ok(res) => res,
+            Err(err) => {
+                if has_next {
+                    last_err = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+        };
+        if status != 200 {
+            let err = anyhow::anyhow!(
+                "reqqr: HTTP {status}: {}",
+                crate::session::truncate(&text, 200)
+            );
+            if status >= 500 && has_next {
+                last_err = Some(err);
+                continue;
+            }
+            return Err(err);
         }
-        bail!("reqqr: server error {code}: {msg}");
+        let v: Value = serde_json::from_str(&text).map_err(|e| {
+            anyhow::anyhow!(
+                "reqqr: không phải JSON ({e}): {}",
+                crate::session::truncate(&text, 200)
+            )
+        })?;
+        let code = v.get("error_code").and_then(Value::as_i64).unwrap_or(0);
+        if code != 0 {
+            let msg = v.get("error_message").and_then(Value::as_str).unwrap_or("");
+            if code == 18012 {
+                let time_left_ms = v
+                    .get("data")
+                    .and_then(|d| d.get("time_left"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(45_000);
+                let secs = ((time_left_ms + 999) / 1000).max(1);
+                bail!("reqqr: server error 18012 (chờ {secs}s): Quá nhiều yêu cầu tạo mã QR, vui lòng đợi {secs} giây rồi thử lại");
+            }
+            bail!("reqqr: server error {code}: {msg}");
+        }
+        return QrLogin::from_data(
+            v.get("data")
+                .ok_or_else(|| anyhow::anyhow!("reqqr: response has no data"))?,
+        );
     }
-    QrLogin::from_data(
-        v.get("data")
-            .ok_or_else(|| anyhow::anyhow!("reqqr: response has no data"))?,
-    )
+
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("reqqr: không có máy chủ đăng nhập khả dụng")))
 }
 
 /// Extract cooldown seconds from a formatted `18012` error string `(chờ <N>s)`.
@@ -375,7 +426,17 @@ pub fn extract_zpw_sek(v: &Value) -> Option<String> {
 /// GET without the error-code check in `Session::send` — the polling endpoint needs
 /// the raw status (408 means "waiting"). Also extracts any `Set-Cookie` header.
 async fn get_raw(s: &Session, url: &str) -> Result<(u16, String, Option<String>)> {
-    let resp = s.http.get(url).send().await?;
+    let resp = match s.http.get(url).send().await {
+        Ok(resp) => resp,
+        Err(_first_err) => {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            s.http
+                .get(url)
+                .send()
+                .await
+                .map_err(|e| anyhow::anyhow!("{}", format_qr_transport_error(&anyhow::Error::new(e))))?
+        }
+    };
     let status = resp.status().as_u16();
 
     let mut sek = None;
@@ -390,7 +451,10 @@ async fn get_raw(s: &Session, url: &str) -> Result<(u16, String, Option<String>)
         }
     }
 
-    let text = resp.text().await?;
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| anyhow::anyhow!("{}", format_qr_transport_error(&anyhow::Error::new(e))))?;
     if s.verbose {
         eprintln!("→ GET {}", crate::session::redact_url(url));
         eprintln!("← {status} {}", crate::session::truncate(&text, 200));

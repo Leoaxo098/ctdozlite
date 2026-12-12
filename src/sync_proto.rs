@@ -2145,6 +2145,16 @@ pub fn sync2_message_to_stored_message(
                     {
                         raw_meta.insert("link_thumb".into(), json!(th));
                     }
+                    if let Some(group) =
+                        crate::chat::MediaGroupLayout::from_content(&normalized.content)
+                    {
+                        if let Ok(val) = serde_json::to_value(&group) {
+                            raw_meta.insert("media_group".into(), val);
+                        }
+                    }
+                    if let Some(size) = crate::chat::photo_size_from_content(&normalized.content) {
+                        raw_meta.insert("media_size".into(), json!(size));
+                    }
                     if text.trim().is_empty()
                         || (text.len() > 20 && !text.contains(' ') && !text.starts_with('['))
                     {
@@ -2248,6 +2258,9 @@ pub fn sync2_message_to_stored_message(
                     raw_meta.insert("link_title".into(), json!("Video"));
                     if let Some(dur) = normalized.content.get("duration").filter(|v| !v.is_null()) {
                         raw_meta.insert("duration".into(), dur.clone());
+                    }
+                    if let Some(size) = crate::chat::video_size_from_content(&normalized.content) {
+                        raw_meta.insert("media_size".into(), json!(size));
                     }
                     text = "[Video]".to_owned();
                 }

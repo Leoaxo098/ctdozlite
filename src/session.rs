@@ -1875,7 +1875,16 @@ pub fn obj(pairs: &[(&str, Value)]) -> Value {
 /// Strip anything that could be a credential before a URL lands in a dump file.
 pub fn redact_url(url: &str) -> String {
     const SENSITIVE: &[&str] = &[
-        "password", "passw", "zpw_sek", "zpw_enk", "cookie", "token", "signkey", "params", "imei",
+        "password",
+        "passw",
+        "zpw_sek",
+        "zpw_enk",
+        "cookie",
+        "token",
+        "signkey",
+        "params",
+        "imei",
+        "computer_name",
     ];
     let Some((base, query)) = url.split_once('?') else {
         return url.to_string();

@@ -1887,6 +1887,9 @@ pub fn merge_thread_into(
                 if existing_msg.media_size.is_none() && msg.media_size.is_some() {
                     existing_msg.media_size = msg.media_size;
                 }
+                if existing_msg.media_group.is_none() && msg.media_group.is_some() {
+                    existing_msg.media_group = msg.media_group;
+                }
                 if existing_msg.kind == crate::message_model::MessageKind::Text
                     && msg.kind != crate::message_model::MessageKind::Text
                     && msg.kind != crate::message_model::MessageKind::Recall

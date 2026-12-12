@@ -249,6 +249,77 @@ fn is_canonical_server_msg_id(id: &str) -> bool {
         && !is_epoch_ms_client_id(id)
 }
 
+/// Returns `true` when two non-backup messages can safely match by content + 5s window.
+fn can_hydrate_match_by_content(existing: &ChatMessage, cm: &ChatMessage) -> bool {
+    if existing.is_restored()
+        || cm.is_restored()
+        || existing.backup_media_ref.is_some()
+        || cm.backup_media_ref.is_some()
+    {
+        return false;
+    }
+    let distinct_canonical_ids = is_canonical_server_msg_id(&existing.id)
+        && is_canonical_server_msg_id(&cm.id)
+        && existing.id != cm.id;
+    if distinct_canonical_ids {
+        let has_media_or_rich = |m: &ChatMessage| {
+            m.kind != crate::message_model::MessageKind::Text
+                || m.media_group.is_some()
+                || m.sticker_id.is_some()
+                || m.location.is_some()
+                || m.oa_card.is_some()
+                || m.link_src.is_some()
+                || m.link_url.as_deref().is_some_and(|s| !s.is_empty())
+                || m.link_thumb.as_deref().is_some_and(|s| !s.is_empty())
+                || matches!(
+                    m.text.trim(),
+                    "[Hình ảnh]"
+                        | "[Video]"
+                        | "[Tập tin]"
+                        | "[Nhãn dán]"
+                        | "[Tin nhắn thoại]"
+                        | "[Vị trí]"
+                )
+        };
+        if has_media_or_rich(existing) || has_media_or_rich(cm) {
+            return false;
+        }
+    }
+    if !existing.client_message_id.is_empty()
+        && !cm.client_message_id.is_empty()
+        && existing.client_message_id != cm.client_message_id
+    {
+        return false;
+    }
+    if let (Some(a), Some(b)) = (
+        existing.link_url.as_deref().filter(|s| !s.is_empty()),
+        cm.link_url.as_deref().filter(|s| !s.is_empty()),
+    ) {
+        if a != b {
+            return false;
+        }
+    }
+    if let (Some(a), Some(b)) = (
+        existing.link_thumb.as_deref().filter(|s| !s.is_empty()),
+        cm.link_thumb.as_deref().filter(|s| !s.is_empty()),
+    ) {
+        if a != b {
+            return false;
+        }
+    }
+    if let (Some(a), Some(b)) = (existing.sticker_id, cm.sticker_id) {
+        if a != b {
+            return false;
+        }
+    }
+    if let (Some(a), Some(b)) = (existing.media_group.as_ref(), cm.media_group.as_ref()) {
+        if a.id != b.id || a.index != b.index {
+            return false;
+        }
+    }
+    true
+}
+
 fn is_placeholder_sender_label(s: &str) -> bool {
     let trimmed = s.trim();
     trimmed.is_empty()
@@ -315,6 +386,19 @@ fn merge_raw_json_preserving_oa_card(existing_raw: &str, incoming_raw: &str) -> 
     };
     if let Some(backup_wire) = existing_obj.get("backup_wire").filter(|v| v.is_object()) {
         incoming_obj.insert("backup_wire".into(), backup_wire.clone());
+    }
+    for key in ["media_group", "media_size", "photo_original_url", "cli_msg_id"] {
+        let missing_in_incoming = incoming_obj
+            .get(key)
+            .is_none_or(|v| v.is_null() || v.as_str().is_some_and(str::is_empty));
+        if missing_in_incoming {
+            if let Some(val) = existing_obj
+                .get(key)
+                .filter(|v| !v.is_null() && !v.as_str().is_some_and(str::is_empty))
+            {
+                incoming_obj.insert(key.into(), val.clone());
+            }
+        }
     }
     if let Some(existing_oa_val) = existing_obj.get("oa_card") {
         if let Ok(existing_card) =
@@ -2177,20 +2261,35 @@ impl MessageStore {
                     && is_canonical_server_msg_id(&target_msg_id)
                     && !trimmed.is_empty() =>
                 {
-                    conn.query_row(
-                        "SELECT msg_id, COALESCE(text, ''), COALESCE(ts, 0), COALESCE(raw_json, '')
-                         FROM messages
-                         WHERE thread_id = ?1
-                           AND is_outgoing = 1
-                           AND (msg_id LIKE 'local_%' OR msg_id LIKE 'out_%')
-                           AND TRIM(COALESCE(text, '')) = ?2
-                           AND ABS(COALESCE(ts, 0) - ?3) <= 15000
-                         ORDER BY ABS(COALESCE(ts, 0) - ?3) ASC
-                         LIMIT 1",
-                        params![&msg.thread_id, trimmed, msg.ts],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                    )
-                    .optional()?
+                    let cand = conn
+                        .query_row(
+                            "SELECT msg_id, COALESCE(text, ''), COALESCE(ts, 0), COALESCE(raw_json, '')
+                             FROM messages
+                             WHERE thread_id = ?1
+                               AND is_outgoing = 1
+                               AND (msg_id LIKE 'local_%' OR msg_id LIKE 'out_%')
+                               AND TRIM(COALESCE(text, '')) = ?2
+                               AND ABS(COALESCE(ts, 0) - ?3) <= 15000
+                             ORDER BY ABS(COALESCE(ts, 0) - ?3) ASC
+                             LIMIT 1",
+                            params![&msg.thread_id, trimmed, msg.ts],
+                            |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, String>(1)?,
+                                    r.get::<_, i64>(2)?,
+                                    r.get::<_, String>(3)?,
+                                ))
+                            },
+                        )
+                        .optional()?;
+                    cand.filter(|(_, _, _, existing_raw)| {
+                        let ex_url = json_link_url(existing_raw);
+                        let in_url = json_link_url(&msg.raw_json);
+                        let both_http = (ex_url.starts_with("http://") || ex_url.starts_with("https://"))
+                            && (in_url.starts_with("http://") || in_url.starts_with("https://"));
+                        !both_http || ex_url == in_url
+                    })
                 }
                 None => None,
             };
@@ -3439,7 +3538,8 @@ impl MessageStore {
                         };
                         if let Some(existing) = t.messages.iter_mut().find(|existing| {
                             (!cm.id.is_empty() && existing.storage_message_id() == cm.id)
-                                || (existing.text == cm.text
+                                || (can_hydrate_match_by_content(existing, &cm)
+                                    && existing.text == cm.text
                                     && existing.is_outgoing == cm.is_outgoing
                                     && (existing.ts == cm.ts
                                         || (existing.ts != 0
@@ -3715,12 +3815,7 @@ impl MessageStore {
                     cm.backup_media_ref = Some(format!("backup-media:{}", cm.id));
                 }
                 if let Some(existing) = t.messages.iter_mut().find(|existing| {
-                    let can_match_by_content = existing.id.is_empty()
-                        || cm.id.is_empty()
-                        || (!existing.is_restored()
-                            && !cm.is_restored()
-                            && existing.backup_media_ref.is_none()
-                            && cm.backup_media_ref.is_none());
+                    let can_match_by_content = can_hydrate_match_by_content(existing, &cm);
                     let match_cli = (!cm.client_message_id.is_empty()
                         && (existing.client_message_id == cm.client_message_id
                             || existing.id == cm.client_message_id
@@ -3856,6 +3951,9 @@ impl MessageStore {
                     existing.edited = existing.edited || cm.edited;
                     if existing.media_size.is_none() {
                         existing.media_size = cm.media_size;
+                    }
+                    if existing.media_group.is_none() {
+                        existing.media_group = cm.media_group;
                     }
                 } else {
                     t.messages.push(cm);

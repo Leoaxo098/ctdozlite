@@ -1132,6 +1132,77 @@ pub async fn handle_rest_request(
     }
 }
 
+const MAX_HTTP_REQUEST_BYTES: usize = 65_536;
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn parse_content_length(head: &str) -> std::result::Result<usize, (u16, &'static str)> {
+    for line in head.lines().skip(1) {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                return val
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| (400, "Invalid Content-Length header"));
+            }
+        }
+    }
+    Ok(0)
+}
+
+/// Read an HTTP/1.x request head and full `Content-Length` body across fragmented TCP writes.
+///
+/// # Errors
+/// Returns `(status_code, message)` (`400` or `413`) if the stream closes early, times out,
+/// carries a malformed `Content-Length`, or exceeds `MAX_HTTP_REQUEST_BYTES`.
+pub async fn read_http_request<R: AsyncReadExt + Unpin>(
+    stream: &mut R,
+) -> std::result::Result<(String, String), (u16, &'static str)> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut content_len: usize = 0;
+
+    loop {
+        if let Some(end) = header_end {
+            let needed = end + 4 + content_len;
+            if buf.len() >= needed {
+                let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+                let body = String::from_utf8_lossy(&buf[end + 4..needed]).into_owned();
+                return Ok((head, body));
+            }
+        }
+
+        let n = match tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut tmp))
+            .await
+        {
+            Ok(Ok(n)) => n,
+            Ok(Err(_)) | Err(_) => return Err((400, "Failed to read complete HTTP request")),
+        };
+        if n == 0 {
+            return Err((400, "Unexpected EOF while reading HTTP request"));
+        }
+        if buf.len() + n > MAX_HTTP_REQUEST_BYTES {
+            return Err((413, "Request entity too large"));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+
+        if header_end.is_none() {
+            if let Some(end) = find_header_end(&buf) {
+                let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+                let cl = parse_content_length(&head)?;
+                if end + 4 + cl > MAX_HTTP_REQUEST_BYTES {
+                    return Err((413, "Request entity too large"));
+                }
+                header_end = Some(end);
+                content_len = cl;
+            }
+        }
+    }
+}
+
 /// Spawn the local HTTP REST & MCP server on `127.0.0.1:<port>`.
 pub async fn run_local_http_server(
     session: Arc<Mutex<Session>>,
@@ -1151,15 +1222,24 @@ pub async fn run_local_http_server(
         let db = db_path.clone();
         let tok = expected_token.clone();
         tokio::spawn(async move {
-            let mut buf = vec![0u8; 65536];
-            let Ok(n) = stream.read(&mut buf).await else {
-                return;
+            let (head, body_part) = match read_http_request(&mut stream).await {
+                Ok(parsed) => parsed,
+                Err((err_status, err_msg)) => {
+                    let status_text = if err_status == 413 {
+                        "413 Payload Too Large"
+                    } else {
+                        "400 Bad Request"
+                    };
+                    let body_str = json!({ "ok": false, "error": err_msg }).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 {status_text}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_str.len(),
+                        body_str
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    return;
+                }
             };
-            if n == 0 {
-                return;
-            }
-            let raw = String::from_utf8_lossy(&buf[..n]);
-            let (head, body_part) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
             let mut lines = head.lines();
             let req_line = lines.next().unwrap_or("");
             let mut parts = req_line.split_whitespace();
@@ -1184,13 +1264,14 @@ pub async fn run_local_http_server(
             }
 
             let (status, json_val) =
-                handle_rest_request(&sess, method, path, body_part, &db).await;
+                handle_rest_request(&sess, method, path, &body_part, &db).await;
             let status_text = match status {
                 200 => "200 OK",
                 202 => "202 Accepted",
                 400 => "400 Bad Request",
                 403 => "403 Forbidden",
                 404 => "404 Not Found",
+                413 => "413 Payload Too Large",
                 _ => "500 Internal Server Error",
             };
             let body_str = serde_json::to_string(&json_val).unwrap_or_else(|_| "{}".into());
