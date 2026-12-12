@@ -20,10 +20,16 @@ pub const SERVICE_MAP_V3: &[(&str, &str)] = &[
     ("emoji_status", "https://emoji-status.chat.zalo.me"),
     ("zcloud", "https://zcld.chat.zalo.me"),
     ("file", "https://tt-files-wpa.chat.zalo.me"),
-    ("voice_call", "https://voicecall-wpa.chat.zalo.me"),
+    ("voice_call", VOICE_CALL),
     ("zwid", ZWID),
     ("sync_action", SYNC_ACTION),
 ];
+
+/// Primary host for `/api/voicecall/*` signaling endpoints.
+pub const VOICE_CALL: &str = "https://voicecall-wpa.chat.zalo.me";
+
+/// Fallback host for `/api/voicecall/*` when [`VOICE_CALL`] encounters transient transport failures.
+pub const VOICE_CALL_FALLBACK: &str = "https://voicecall-wpa.zaloapp.com";
 
 /// Host for `/api/znoise` (`cmd 12390`) ID resolution during Sync V2.
 pub const ZWID: &str = "https://zwid.api.zalo.me";

@@ -18,7 +18,6 @@ pub const ZPW_VER: &str = "697";
 pub const ZPW_TYPE: &str = "30";
 pub const CONFIG_DOMAIN: &str = "zaloapp.com";
 
-
 // ---------------------------------------------------------------------------
 // Client-Side Privacy Blocker (block outbound typing / delivered / seen)
 /// ---------------------------------------------------------------------------
@@ -466,6 +465,10 @@ impl Domains {
         if canonical == "wpa_chat" {
             push_unique_host(&mut list, crate::endpoints::WPA_CHAT);
         }
+        if canonical == "voice_call" {
+            push_unique_host(&mut list, crate::endpoints::VOICE_CALL_FALLBACK);
+            list.retain(|u| crate::endpoints::is_trusted_zalo_cookie_host(u));
+        }
         if canonical == "label" {
             list.retain(|u| is_valid_label_host(u));
         }
@@ -730,6 +733,8 @@ fn build_http_client_with_redirect(
         .cookie_provider(Arc::clone(jar))
         .default_headers(default_headers)
         .redirect(redirect)
+        .pool_idle_timeout(std::time::Duration::from_secs(30))
+        .tcp_keepalive(std::time::Duration::from_secs(30))
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(35))
         .user_agent(
@@ -992,6 +997,7 @@ impl Session {
             "https://tt-sticker-wpa.chat.zalo.me",
             "https://tt-sticker-wpa.zaloapp.com",
             "https://sticker-wpa.chat.zalo.me",
+            crate::endpoints::VOICE_CALL_FALLBACK,
             &self.domains.auth,
             &self.domains.chat,
             &self.domains.conversation,
@@ -1257,11 +1263,12 @@ impl Session {
         };
         // Session cũ lưu "DESKTOP" cứng (macOS không có COMPUTERNAME) — thay bằng
         // hostname thật để phone hiển thị/match đúng tên máy khi sync.
-        self.computer_name = if saved.computer_name.trim().is_empty() || saved.computer_name == "DESKTOP" {
-            Self::real_computer_name()
-        } else {
-            saved.computer_name
-        };
+        self.computer_name =
+            if saved.computer_name.trim().is_empty() || saved.computer_name == "DESKTOP" {
+                Self::real_computer_name()
+            } else {
+                saved.computer_name
+            };
         self.domains = saved.domains;
         // Older sessions stored the long-polling hosts in `chat` / `conversation`
         // when `zpw_chts_new` / `zpw_ctrs_new` overwrote the REST domains. Rescind
@@ -1430,7 +1437,10 @@ impl Session {
         if err.downcast_ref::<SessionError>().is_some() {
             return false;
         }
-        if err.downcast_ref::<reqwest::Error>().is_some() {
+        if err
+            .chain()
+            .any(|c| c.downcast_ref::<reqwest::Error>().is_some())
+        {
             return true;
         }
         let msg = err.to_string();
@@ -1638,39 +1648,49 @@ impl Session {
             }
         }
         let method = m.as_str().to_string();
-        let mut rb = self.http.request(m, url);
-        if let Some(sek) = self.effective_zpw_sek() {
-            self.seed_zpw_sek_cookies(&sek);
-            let is_zalo_host = reqwest::Url::parse(url)
-                .map(|u| {
-                    u.host_str()
-                        .map(|h| {
-                            h == "zalo.me"
-                                || h.ends_with(".zalo.me")
-                                || h == "zaloapp.com"
-                                || h.ends_with(".zaloapp.com")
-                        })
-                        .unwrap_or(false)
-                })
-                .unwrap_or_else(|_| url.contains("zalo.me") || url.contains("zaloapp.com"));
-            if is_zalo_host {
-                rb = rb.header("Cookie", format!("zpw_sek={sek}; _zlang=vi"));
-                rb = rb.header("zpw_sek", &sek);
-                rb = rb.header("Origin", "https://chat.zalo.me");
-                rb = rb.header("Referer", "https://chat.zalo.me/");
+        let build_request = || {
+            let mut rb = self.http.request(m.clone(), url);
+            if let Some(sek) = self.effective_zpw_sek() {
+                self.seed_zpw_sek_cookies(&sek);
+                let is_zalo_host = reqwest::Url::parse(url)
+                    .map(|u| {
+                        u.host_str()
+                            .map(|h| {
+                                h == "zalo.me"
+                                    || h.ends_with(".zalo.me")
+                                    || h == "zaloapp.com"
+                                    || h.ends_with(".zaloapp.com")
+                            })
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or_else(|_| url.contains("zalo.me") || url.contains("zaloapp.com"));
+                if is_zalo_host {
+                    rb = rb.header("Cookie", format!("zpw_sek={sek}; _zlang=vi"));
+                    rb = rb.header("zpw_sek", &sek);
+                    rb = rb.header("Origin", "https://chat.zalo.me");
+                    rb = rb.header("Referer", "https://chat.zalo.me/");
+                }
+            }
+            if let Some(b) = &body {
+                rb = rb
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .body(b.clone());
+            }
+            rb
+        };
+        let mut resp_result = build_request().send().await;
+        if let Err(ref e) = resp_result {
+            if m == Method::GET && !e.is_timeout() && !e.is_redirect() && !e.is_status() {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                resp_result = build_request().send().await;
             }
         }
-        if let Some(b) = &body {
-            rb = rb
-                .header("Content-Type", "application/x-www-form-urlencoded")
-                .body(b.clone());
-        }
-        let resp_result = rb.send().await;
         let latency_ms = start.elapsed().as_millis();
 
         let resp = match resp_result {
             Ok(r) => r,
             Err(e) => {
+                let err_chain = format_reqwest_error_chain(&e);
                 crate::logger::log_request(
                     &method,
                     url,
@@ -1678,9 +1698,9 @@ impl Session {
                     latency_ms,
                     body.as_deref().unwrap_or(""),
                     None,
-                    Some(&e.to_string()),
+                    Some(&err_chain),
                 );
-                return Err(e.into());
+                return Err(anyhow::Error::new(e).context(err_chain));
             }
         };
 
@@ -1899,6 +1919,57 @@ pub fn truncate(s: &str, n: usize) -> String {
     } else {
         let t: String = s.chars().take(n).collect();
         format!("{t}…")
+    }
+}
+
+/// Format the root cause chain of a `reqwest::Error` with URL query credentials redacted.
+fn format_reqwest_error_chain(err: &reqwest::Error) -> String {
+    use std::error::Error as StdError;
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(source) = cur {
+        let piece = redact_urls_in_text(&source.to_string());
+        if !piece.is_empty() && !parts.iter().any(|p| p == &piece) {
+            parts.push(piece);
+        }
+        cur = source.source();
+    }
+    if parts.is_empty() {
+        return redact_urls_in_text(&err.to_string());
+    }
+    parts.join(": ")
+}
+
+/// Redact any `http://` or `https://` URLs inside free-form error text using [`redact_url`].
+pub fn redact_urls_in_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("https://").or_else(|| rest.find("http://")) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '"' | '\'' | ',' | ';'))
+            .unwrap_or(after.len());
+        out.push_str(&redact_url(&after[..end]));
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Format an `anyhow::Error` concisely with its cause chain and URL query credentials redacted.
+pub fn format_transport_error(err: &anyhow::Error) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for cause in err.chain() {
+        let piece = redact_urls_in_text(&cause.to_string());
+        if !piece.is_empty() && !parts.iter().any(|p| p == &piece) {
+            parts.push(piece);
+        }
+    }
+    if parts.is_empty() {
+        redact_urls_in_text(&err.to_string())
+    } else {
+        parts.join(": ")
     }
 }
 
