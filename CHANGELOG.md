@@ -5,6 +5,23 @@ Xem thêm quy ước tại [ADR 0003 — Chính sách Changelog & Release Notes]
 
 ## [Unreleased]
 
+## [0.1.8-beta] - 2026-12-12
+
+> **Bản thử nghiệm (Pre-release / Beta):** Phát hành cho người dùng bật kênh cập nhật Beta hoặc muốn trải nghiệm sớm đợt nâng cấp lớn phần gọi thoại/gọi video. Bản này **không tự động nhắc cập nhật** cho người dùng bản ổn định (`0.1.7`).
+
+### Điểm nhấn quan trọng — Cải thiện rất lớn phần gọi thoại & gọi video (Call / Video Call)
+
+- **Giải mã video nhận & Local Preview bằng OpenH264 native** (`crates/native-video-codec`, `crates/native-video-ingress`, `src/media.rs`): Loại bỏ tiến trình phụ `ffmpeg` cho chiều nhận và khung PIP xem trước nội bộ; giải mã trực tiếp ở độ phân giải gốc phía gửi (hỗ trợ video dọc portrait lên tới 1080p và đầy đủ hệ màu mobile BT.601/BT.709 full/limited) kèm tự khôi phục ngay gói IDR đầu tiên khi mất gói mạng.
+- **Tối ưu triệt để độ mượt, tốc độ phản hồi & chất lượng hình ảnh chiều gửi PC → Điện thoại** (`src/media.rs`): Bổ sung `OutboundVideoQueue` bảo toàn thứ tự P-frame strict FIFO trong từng GOP (chỉ nhảy tới IDR mới hơn khi có backlog, triệt tiêu lỗi rớt P-frame giữa GOP từng gây bão `PSFB/PLI`), gửi frame webcam ngay lập tức không bị mốc 41ms kìm, bật cờ độ trễ thấp cho FFmpeg (`-fflags nobuffer -flags low_delay -flush_packets 1`), nâng cấu hình webcam từ `320×240 @ 15fps` lên `640×480 @ 24fps` (`-preset veryfast -tune zerolatency`, `750k / maxrate 950k / bufsize 380k`, `keyint=24`), hạ `RTP_MAX_PAYLOAD = 1140` và nâng `VIDEO_REMB_BITRATE_BPS` lên `2.5 Mbps`.
+- **Ổn định đường truyền âm thanh, hết trễ tiếng & hết cảnh báo "Đường truyền không ổn định"** (`src/media.rs`): Bổ sung Audio RTCP `SR + SDES` mỗi 1 giây, tính interarrival jitter theo chuẩn RFC 3550, gắn RTP TWCC header extension (ID 5) + gửi phản hồi `TWCC feedback` mỗi 200ms, bật Opus in-band FEC (`24 kbps`, `10%` loss), sửa triệt để trễ âm thanh TX/RX và triển khai bộ đệm phát lại **NACK retransmission** cho cả kênh **Audio** (`128` gói) lẫn **Video** (`256` gói, `outer=0x0f`).
+- **Giao diện cuộc gọi & Bảo mật log ở Production Mode** (`src/gui/modals.rs`, `src/gui.rs`, `src/call.rs`): Tinh chỉnh bố cục thanh trên / cột nút cuộc gọi đến / panel dưới của cửa sổ cuộc gọi và ẩn hoàn toàn nhật ký `[call]` / `call_trace.log` khi chạy Production Mode (chỉ bật khi chạy `--dev` hoặc đặt `ZALO_CALL_TRACE=1`).
+
+### Sửa lỗi & Cải tiến khác
+
+- **Đồng bộ lịch sử & Album ảnh** (`src/sync_proto.rs`, `src/chat.rs`, `src/store.rs`, `src/gui/workspace.rs`, `src/gui/modals.rs`): Bảo toàn `media_group` và `media_size` khi giải mã Sync V2 / gộp hội thoại, chống ghép nhầm các tin nhắn ảnh/media khác `msg_id` khi hydrate SQLite, và bổ sung popover/tooltip Trung tâm đồng bộ trực tiếp trên thanh bên.
+- **Đăng nhập QR & che thông tin nhạy cảm** (`src/qr.rs`, `src/session.rs`): Bổ sung failover qua các máy chủ đăng nhập và retry khi lỗi mạng tạm thời kèm thông báo tiếng Việt rõ ràng; che thêm tham số `computer_name` trong `redact_url`.
+- **Local REST/MCP HTTP Server & An toàn GUI** (`src/api_mcp.rs`, `src/gui/poll_card.rs`): Sửa lỗi mất body JSON khi TCP gửi phân mảnh header/body trong `read_http_request` (đọc đủ `Content-Length`, giới hạn `64 KiB`, trả `400`/`413`) và loại bỏ `.expect()` / siết `.clamp()` an toàn trong `poll_card.rs`.
+
 ## [0.1.7] - 2026-12-12
 
 ### Điểm nổi bật & Tính năng mới

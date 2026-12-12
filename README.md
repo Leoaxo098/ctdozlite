@@ -23,8 +23,9 @@ Client Zalo Desktop thuần **Rust** (`eframe`/`egui` + `ratatui`), kết nối 
 
 ---
 
-## Có gì mới trong v0.1.7
+## Có gì mới trong v0.1.7 & bản thử nghiệm v0.1.8-beta
 
+- **Thử nghiệm ([`v0.1.8-beta` Pre-release](https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.1.8-beta)):** **Cải thiện rất lớn phần gọi thoại & gọi video (Call / Video Call)** — giải mã video nhận & PIP bằng OpenH264 native (hỗ trợ dọc tới 1080p), tối ưu truyền webcam `640×480 @ 24fps` độ trễ thấp giữ nguyên thứ tự P-frame FIFO, sửa trễ âm thanh và bổ sung đầy đủ RTCP `SR+SDES`, TWCC feedback, Audio/Video NACK retransmission & Opus FEC cùng sửa lỗi đồng bộ/QR/HTTP server. Xem [Changelog v0.1.8-beta](CHANGELOG.md#018-beta---2026-12-12).
 - **Ổn định ([`v0.1.7`](https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.1.7) — mới nhất cho mọi người dùng):**
   - **Đồng bộ lịch sử Pure-Rust Phone Sync V2 ([#274](https://github.com/ctdoteam1110/ctdozlite/pull/274) · `#274`):** Giải mã & đồng bộ lịch sử điện thoại hoàn toàn bằng Rust (`@Keinamvy`), không còn phụ thuộc Wasmtime mặc định.
   - **Sửa dán ảnh clipboard `Cmd+V` & `NSImage` trên macOS ([#273](https://github.com/ctdoteam1110/ctdozlite/pull/273) · `#273`):** Hỗ trợ phím tắt `Cmd+V` và dán ảnh chụp màn hình / pasteboard trực tiếp (`@NguyenThoaizippro`).
