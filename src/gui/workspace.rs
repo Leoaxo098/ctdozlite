@@ -821,6 +821,7 @@ impl ZaloGuiApp {
             self.render_reactions_dialog(ctx, pal);
             self.render_call_overlay(ctx, pal);
             self.render_image_viewer_modal(ctx, pal);
+            self.render_image_print_modal(ctx, pal);
             self.render_video_player_modal(ctx, pal);
             self.render_doc_viewer_modal(ctx, pal);
             self.render_phone_lookup_modal(ctx, pal);
@@ -840,6 +841,7 @@ impl ZaloGuiApp {
             self.render_reactions_dialog(ctx, pal);
             self.render_call_overlay(ctx, pal);
             self.render_image_viewer_modal(ctx, pal);
+            self.render_image_print_modal(ctx, pal);
             self.render_video_player_modal(ctx, pal);
             self.render_doc_viewer_modal(ctx, pal);
             self.render_phone_lookup_modal(ctx, pal);
@@ -8519,6 +8521,13 @@ impl ZaloGuiApp {
                                 BubbleAction::SaveMedia { url, file_name } => {
                                     self.save_media(url, file_name);
                                 }
+                                BubbleAction::PrintImage {
+                                    url,
+                                    fallback_url,
+                                    title,
+                                } => {
+                                    self.open_image_print_modal(url, fallback_url, title);
+                                }
                                 BubbleAction::RetryMediaFetch { key, url } => {
                                     self.failed_stickers.remove(&key);
                                     self.loading_stickers.remove(&key);
@@ -10193,6 +10202,7 @@ impl ZaloGuiApp {
         self.render_reactions_dialog(ctx, pal);
         self.render_call_overlay(ctx, pal);
         self.render_image_viewer_modal(ctx, pal);
+        self.render_image_print_modal(ctx, pal);
         self.render_map_viewer_modal(ctx, pal);
         self.render_video_player_modal(ctx, pal);
         self.render_doc_viewer_modal(ctx, pal);

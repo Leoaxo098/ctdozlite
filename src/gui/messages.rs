@@ -3637,6 +3637,7 @@ fn render_oa_rich_card(
                         }
                     }
                     let mut open_popup = false;
+                    let mut print_banner = false;
                     resp.context_menu(|ui| {
                         let menu_pal = if ui.visuals().dark_mode {
                             ThemePalette::dark()
@@ -3656,6 +3657,18 @@ fn render_oa_rich_card(
                             open_popup = true;
                             ui.close_menu();
                         }
+                        if context_menu_item(
+                            ui,
+                            Some(lucide::PRINTER),
+                            "In ảnh…",
+                            &menu_pal,
+                            false,
+                        )
+                        .clicked()
+                        {
+                            print_banner = true;
+                            ui.close_menu();
+                        }
                         if let Some(u) = primary_url {
                             if context_menu_item(
                                 ui,
@@ -3671,7 +3684,13 @@ fn render_oa_rich_card(
                             }
                         }
                     });
-                    if open_popup && action.is_none() {
+                    if print_banner && action.is_none() {
+                        action = Some(BubbleAction::PrintImage {
+                            url: b_url.to_string(),
+                            fallback_url: None,
+                            title: popup_title.clone(),
+                        });
+                    } else if open_popup && action.is_none() {
                         action = Some(BubbleAction::OpenImagePopup {
                             tex_key: key,
                             full_url: b_url.to_string(),
@@ -6792,6 +6811,11 @@ pub(super) enum BubbleAction {
         url: String,
         file_name: String,
     },
+    PrintImage {
+        url: String,
+        fallback_url: Option<String>,
+        title: String,
+    },
     RetryMediaFetch {
         key: String,
         url: String,
@@ -7372,27 +7396,38 @@ pub(super) fn bubble_context_menu(
 
                     if !vanished && is_zalo_photo_message(msg) {
                         if let Some(thumb_url) = photo_primary_url(msg) {
+                            let photo_title = msg
+                                .link_title
+                                .clone()
+                                .filter(|t| {
+                                    !t.is_empty()
+                                        && !t.starts_with("http://")
+                                        && !t.starts_with("https://")
+                                })
+                                .unwrap_or_else(|| "Hình ảnh".to_string());
                             if menu_item(ui, lucide::SEARCH, "Xem ảnh phóng to", pal.text_primary)
                                 .clicked()
                             {
                                 action = Some(BubbleAction::OpenImagePopup {
                                     tex_key: crate::gui::thumb_cache_key(thumb_url),
                                     full_url: photo_open_target(msg, thumb_url),
-                                    title: msg
-                                        .link_title
-                                        .clone()
-                                        .filter(|t| {
-                                            !t.is_empty()
-                                                && !t.starts_with("http://")
-                                                && !t.starts_with("https://")
-                                        })
-                                        .unwrap_or_else(|| "Hình ảnh".to_string()),
+                                    title: photo_title.clone(),
                                     sender: if msg.is_outgoing {
                                         "Bạn".to_string()
                                     } else {
                                         msg.sender.clone()
                                     },
                                     time: msg.time.clone(),
+                                });
+                                close_menu = true;
+                            }
+                            if menu_item(ui, lucide::PRINTER, "In ảnh…", pal.text_primary)
+                                .clicked()
+                            {
+                                action = Some(BubbleAction::PrintImage {
+                                    url: photo_open_target(msg, thumb_url),
+                                    fallback_url: Some(thumb_url.to_string()),
+                                    title: photo_title,
                                 });
                                 close_menu = true;
                             }
@@ -7438,10 +7473,22 @@ pub(super) fn bubble_context_menu(
                             }
                             // Photos and videos go to the OS Downloads folder; other files keep
                             // the configurable per-account download folder.
+                            let att_kind = classify_attachment(msg);
                             let is_media = matches!(
-                                classify_attachment(msg),
+                                att_kind,
                                 Some(AttachmentKind::Image | AttachmentKind::Video)
                             );
+                            if matches!(att_kind, Some(AttachmentKind::Image))
+                                && menu_item(ui, lucide::PRINTER, "In ảnh…", pal.text_primary)
+                                    .clicked()
+                            {
+                                action = Some(BubbleAction::PrintImage {
+                                    url: url.to_string(),
+                                    fallback_url: msg.link_thumb.clone(),
+                                    title: resolved_name.clone(),
+                                });
+                                close_menu = true;
+                            }
                             if is_media {
                                 if menu_item(ui, lucide::DOWNLOAD, "Tải về máy", pal.text_primary)
                                     .clicked()

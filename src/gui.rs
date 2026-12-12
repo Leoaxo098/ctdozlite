@@ -1194,6 +1194,30 @@ pub enum GuiEvent {
         url: String,
         result: Result<(String, String), String>,
     },
+    /// Decoded preview texture + original image payload + OS printer list for print dialog.
+    PrintImageReady {
+        request_id: u64,
+        printers: Vec<crate::image_print::PrinterInfo>,
+        image_bytes: std::sync::Arc<Vec<u8>>,
+        image_dims: (u32, u32),
+        preview: egui::ColorImage,
+    },
+    /// Failed to fetch/decode image for printing; still surfaces detected OS printers.
+    PrintImageFailed {
+        request_id: u64,
+        printers: Vec<crate::image_print::PrinterInfo>,
+        error: String,
+    },
+    /// Completion of `WorkerCmd::ExecuteImagePrint`.
+    ImagePrintFinished {
+        request_id: u64,
+        result: Result<String, String>,
+    },
+    /// Completion of `WorkerCmd::ExportPrintPagePng`; `result` is `(file_name, full_path)`.
+    PrintPageExported {
+        request_id: u64,
+        result: Result<(String, String), String>,
+    },
     /// Worker đã tải + trích text xem trước tài liệu (session-only).
     DocPreviewReady {
         msg_id: String,
@@ -1654,6 +1678,27 @@ struct ImageViewerModal {
     gallery_index: usize,
 }
 
+struct ImagePrintModal {
+    request_id: u64,
+    needs_focus: bool,
+    url: String,
+    fallback_url: Option<String>,
+    title: String,
+    loading: bool,
+    printing: bool,
+    exporting: bool,
+    show_margin_guide: bool,
+    show_advanced: bool,
+    error: Option<String>,
+    printers: Vec<crate::image_print::PrinterInfo>,
+    options: crate::image_print::PrintOptions,
+    image_bytes: Option<std::sync::Arc<Vec<u8>>>,
+    image_dims: Option<(u32, u32)>,
+    preview_source: Option<std::sync::Arc<egui::ColorImage>>,
+    preview_key: Option<(u8, bool, bool, crate::image_print::PrintColorMode)>,
+    preview_tex: Option<TextureHandle>,
+}
+
 /// One photo the image viewer can step to.
 #[derive(Debug, Clone)]
 struct GalleryPhoto {
@@ -1933,6 +1978,8 @@ pub(crate) struct AppSettings {
     llm_api_key: String,
     #[serde(default)]
     llm_model: String,
+    #[serde(default)]
+    pub(crate) print_options: crate::image_print::PrintOptions,
     info_drawer_open: bool,
 }
 
@@ -2024,6 +2071,7 @@ impl Default for AppSettings {
             llm_base_url: String::new(),
             llm_api_key: String::new(),
             llm_model: String::new(),
+            print_options: crate::image_print::PrintOptions::default(),
             info_drawer_open: false,
         }
     }
@@ -2612,6 +2660,8 @@ pub struct ZaloGuiApp {
     pub(crate) typing_map: HashMap<String, (String, std::time::Instant)>,
     active_call: Option<ActiveCallOverlay>,
     image_viewer: Option<ImageViewerModal>,
+    image_print_modal: Option<ImagePrintModal>,
+    next_print_request_id: u64,
     map_viewer: Option<MapViewerModal>,
     pub(crate) video_player: Option<VideoPlayerModal>,
 
@@ -3128,6 +3178,8 @@ impl ZaloGuiApp {
             typing_map: HashMap::new(),
             active_call: None,
             image_viewer: None,
+            image_print_modal: None,
+            next_print_request_id: 0,
             map_viewer: None,
             video_player: None,
             status_msg: "Trực tuyến · Sẵn sàng".into(),
@@ -4013,6 +4065,62 @@ impl ZaloGuiApp {
         }
     }
 
+    /// Opens the direct image print modal and starts loading the full-resolution photo off-thread.
+    pub(super) fn open_image_print_modal(
+        &mut self,
+        url: String,
+        fallback_url: Option<String>,
+        title: String,
+    ) {
+        self.next_print_request_id = self.next_print_request_id.wrapping_add(1).max(1);
+        let request_id = self.next_print_request_id;
+        let clean_title = if title.trim().is_empty() {
+            "Hình ảnh".to_string()
+        } else {
+            title.trim().to_string()
+        };
+        let mut options = self.settings.print_options.clone();
+        options.reset_per_photo_transforms();
+        options.copies = options.clamped_copies();
+        options.scale_percent = options.clamped_scale_percent();
+        self.image_print_modal = Some(ImagePrintModal {
+            request_id,
+            needs_focus: true,
+            url: url.clone(),
+            fallback_url: fallback_url.clone(),
+            title: clean_title,
+            loading: true,
+            printing: false,
+            exporting: false,
+            show_margin_guide: false,
+            show_advanced: false,
+            error: None,
+            printers: Vec::new(),
+            options,
+            image_bytes: None,
+            image_dims: None,
+            preview_source: None,
+            preview_key: None,
+            preview_tex: None,
+        });
+
+        let dispatched = WORKER_TX.get().is_some_and(|tx| {
+            tx.send(WorkerCmd::LoadPrintPreview {
+                request_id,
+                url,
+                fallback_url,
+                backup_scope: backup_media_scope(),
+            })
+            .is_ok()
+        });
+        if !dispatched {
+            if let Some(modal) = self.image_print_modal.as_mut() {
+                modal.loading = false;
+                modal.error = Some("Không thể khởi động tác vụ nạp ảnh để in".to_string());
+            }
+        }
+    }
+
     /// Ask the worker to save a photo/video into the configured download directory, ignoring
     /// repeat clicks while the same URL is still being saved.
     pub(super) fn save_media(&mut self, url: String, file_name: String) {
@@ -4571,6 +4679,7 @@ impl ZaloGuiApp {
         self.update_modal_open = false;
         self.dev_panel_open = false;
         self.image_viewer = None;
+        self.image_print_modal = None;
         self.map_viewer = None;
         self.video_player = None;
         self.doc_viewer = None;
@@ -4864,6 +4973,7 @@ impl ZaloGuiApp {
         self.phone_sync_last_report = None;
         set_backup_media_scope("");
         self.image_viewer = None;
+        self.image_print_modal = None;
         self.is_logged_in = false;
         self.account_switch_in_flight = false;
         self.clear_map_cache_and_viewer();
@@ -5298,6 +5408,7 @@ impl ZaloGuiApp {
                     self.phone_sync_last_report = None;
                         set_backup_media_scope(&uin);
                         self.image_viewer = None;
+                        self.image_print_modal = None;
                         self.flush_group_note_pending();
                         self.group_note_drafts.clear();
                         self.group_note_loaded.clear();
@@ -5949,6 +6060,7 @@ impl ZaloGuiApp {
                     self.phone_sync_last_report = None;
                     set_backup_media_scope(&self.user_uin);
                     self.image_viewer = None;
+                    self.image_print_modal = None;
                     self.threads.clear();
                     self.unread_counts.clear();
                     self.reaction_unread_counts.clear();
@@ -6020,6 +6132,7 @@ impl ZaloGuiApp {
                     self.phone_sync_last_report = None;
                     set_backup_media_scope(&uin);
                     self.image_viewer = None;
+                    self.image_print_modal = None;
                     self.is_logged_in = true;
                     self.has_saved_credentials_cached = true;
                     self.pending_add_account_uin = None;
@@ -7926,6 +8039,90 @@ impl ZaloGuiApp {
                             path,
                         ),
                         Err(e) => self.show_toast(format!("Lỗi tải về: {e}")),
+                    }
+                }
+                GuiEvent::PrintImageReady {
+                    request_id,
+                    printers,
+                    image_bytes,
+                    image_dims,
+                    preview,
+                } => {
+                    if let Some(modal) = self.image_print_modal.as_mut() {
+                        if modal.request_id == request_id {
+                            modal.loading = false;
+                            modal.error = None;
+                            modal.printers = printers;
+                            if let Some(matched) = modal
+                                .printers
+                                .iter()
+                                .find(|p| p.name.eq_ignore_ascii_case(modal.options.printer_name.trim()))
+                                .or_else(|| modal.printers.iter().find(|p| p.is_default))
+                                .or_else(|| modal.printers.first())
+                            {
+                                modal.options.printer_name = matched.name.clone();
+                            }
+                            modal.image_bytes = Some(image_bytes);
+                            modal.image_dims = Some(image_dims);
+                            modal.preview_source = Some(std::sync::Arc::new(preview));
+                            modal.preview_key = None;
+                            modal.preview_tex = None;
+                        }
+                    }
+                }
+                GuiEvent::PrintImageFailed {
+                    request_id,
+                    printers,
+                    error,
+                } => {
+                    if let Some(modal) = self.image_print_modal.as_mut() {
+                        if modal.request_id == request_id {
+                            modal.loading = false;
+                            modal.printing = false;
+                            modal.exporting = false;
+                            modal.printers = printers;
+                            modal.error = Some(error);
+                        }
+                    }
+                }
+                GuiEvent::ImagePrintFinished { request_id, result } => {
+                    if self
+                        .image_print_modal
+                        .as_ref()
+                        .is_some_and(|m| m.request_id == request_id)
+                    {
+                        match result {
+                            Ok(printer) => {
+                                self.image_print_modal = None;
+                                self.show_toast(format!("Đã gửi lệnh in tới {printer}"));
+                            }
+                            Err(err) => {
+                                if let Some(modal) = self.image_print_modal.as_mut() {
+                                    modal.printing = false;
+                                    modal.error = Some(err.clone());
+                                }
+                                self.show_toast(format!("Lỗi in ảnh: {err}"));
+                            }
+                        }
+                    }
+                }
+                GuiEvent::PrintPageExported { request_id, result } => {
+                    if let Some(modal) = self.image_print_modal.as_mut() {
+                        if modal.request_id == request_id {
+                            modal.exporting = false;
+                            match result {
+                                Ok((fname, path)) => {
+                                    self.show_toast_with_reveal(
+                                        format!("Đã lưu trang in \"{fname}\" tại {path}"),
+                                        path,
+                                    );
+                                }
+                                Err(err) => {
+                                    modal.error = Some(err.clone());
+                                    self.show_toast(format!("Lỗi lưu trang in: {err}"));
+                                }
+                            }
+                        }
                     }
                 }
                 GuiEvent::DocPreviewReady {
@@ -10588,6 +10785,7 @@ impl ZaloGuiApp {
         self.reset_backup_ui();
         set_backup_media_scope("");
         self.image_viewer = None;
+        self.image_print_modal = None;
         self.is_logged_in = false;
         self.account_switch_in_flight = false;
         self.clear_map_cache_and_viewer();
