@@ -652,7 +652,7 @@ pub(crate) fn egui_paste_event_triggered(i: &egui::InputState) -> bool {
             repeat: false,
             modifiers,
             ..
-        } => modifiers.ctrl,
+        } => modifiers.command || modifiers.ctrl || modifiers.mac_cmd,
         egui::Event::Key {
             key: Key::Insert,
             pressed: true,
@@ -843,10 +843,18 @@ pub(super) fn read_clipboard_image_to_png(
         let tmp = std::env::temp_dir().join(format!("zalo_mac_clip_{now}.png"));
         let tmp_str = tmp.to_str().unwrap_or("/tmp/zalo_mac_clip.png");
         let script = format!(
-            "try\nset img to the clipboard as «class PNGf»\nset fp to open for access (POSIX file \"{tmp_str}\") with write permission\nset eof fp to 0\nwrite img to fp\nclose access fp\nreturn \"ok\"\non error\nreturn \"none\"\nend try"
+            "ObjC.import('AppKit');\
+            var pb = $.NSPasteboard.generalPasteboard;\
+            var img = $.NSImage.alloc.initWithPasteboard(pb);\
+            if (!img || img.isNil()) {{ 'none'; }} else {{\
+                var tiff = img.TIFFRepresentation;\
+                var rep = tiff && !tiff.isNil() ? $.NSBitmapImageRep.imageRepWithData(tiff) : null;\
+                var png = rep && !rep.isNil() ? rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $()) : null;\
+                if (png && !png.isNil() && png.writeToFileAtomically($( {tmp_str:?} ), true)) {{ 'ok'; }} else {{ 'none'; }}\
+            }}"
         );
         if let Ok(out) = std::process::Command::new("osascript")
-            .args(["-e", &script])
+            .args(["-l", "JavaScript", "-e", &script])
             .output()
         {
             let s = String::from_utf8_lossy(&out.stdout);
@@ -8114,6 +8122,36 @@ mod preview_tests {
             },
         );
         assert!(!repeated, "OS key-repeat Ctrl+V must not re-trigger paste");
+    }
+
+    #[test]
+    fn clipboard_paste_triggers_on_macos_cmd_v() {
+        let ctx = egui::Context::default();
+        let cmd_v = egui::Event::Key {
+            key: Key::V,
+            physical_key: Some(Key::V),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers {
+                command: true,
+                mac_cmd: true,
+                ctrl: false,
+                ..Default::default()
+            },
+        };
+        let mut triggered = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                focused: true,
+                time: Some(60.0),
+                events: vec![cmd_v],
+                ..Default::default()
+            },
+            |ctx| {
+                triggered = ctx.input(egui_paste_event_triggered);
+            },
+        );
+        assert!(triggered, "macOS Cmd+V press must trigger clipboard paste");
     }
 
     #[test]
