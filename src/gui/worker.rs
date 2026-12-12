@@ -789,6 +789,7 @@ pub enum WorkerCmd {
         partner_name: String,
         partner_avatar: Option<String>,
         is_video: bool,
+        cam_enabled: bool,
         is_group: bool,
     },
     AnswerCall {
@@ -7456,6 +7457,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             partner_name,
                             partner_avatar,
                             is_video,
+                            cam_enabled,
                             is_group,
                         } => {
                             let kind_label = if is_video { "Gọi video" } else { "Gọi thoại" };
@@ -7464,6 +7466,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 &partner_name,
                                 partner_avatar.as_deref(),
                                 is_video,
+                                cam_enabled,
                                 is_group,
                             );
                             let status_msg = format!(

@@ -9908,6 +9908,7 @@ impl ZaloGuiApp {
                     partner_name: call.partner_name.clone(),
                     partner_avatar: None,
                     is_video: call.is_video,
+                    cam_enabled: call.cam_enabled,
                     is_group: call.is_group,
                 });
             }
