@@ -5,6 +5,31 @@ Xem thêm quy ước tại [ADR 0003 — Chính sách Changelog & Release Notes]
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-12
+
+### Điểm nổi bật & Tính năng mới
+
+- **Đồng bộ lịch sử điện thoại Pure-Rust Phone Sync V2** ([PR #274](https://github.com/ctdoteam1110/ctdozlite/pull/274) bởi `@Keinamvy`): Triển khai trọn vẹn bộ mã hóa (`src/sync_v2_crypto.rs`), giải mã protobuf/chuẩn hóa (`src/sync_proto.rs`), máy trạng thái phiên (`src/sync_state.rs`) và gia cố Sync V1 hoàn toàn bằng Rust — không còn yêu cầu Wasmtime mặc định.
+- **Trình xem trước tệp đa định dạng thuần Rust ngay trong app** (40+ định dạng): rasterize PDF trực tiếp bằng `hayro` (không cần PowerShell/WinRT), SVG/SVGZ bằng `resvg`, slide/Word trực quan (LibreOffice → `hayro` + fallback thumbnail OOXML), xem cây thư mục tệp nén (`.zip`, `.tar`, `.tgz`, `.tzst`, `.gz`, `.zst`) và xem mã nguồn/JSON/YAML/log có đánh số dòng & tô màu cú pháp.
+- **Thẻ OA giàu nội dung (`ZInstant`) & đồng bộ Business Box:** Cải thiện hiển thị ảnh bìa, thẻ hành động OA và hiển thị đầy đủ các Official Account trong danh sách hội thoại.
+- **Đồng bộ tắt thông báo hai chiều** theo chuẩn Zalo PC ([PR #269](https://github.com/ctdoteam1110/ctdozlite/pull/269) bởi `@thanhtrieunguyen`) và **lưu toàn bộ tệp tải về đúng thư mục `download_dir` đã cấu hình** ([PR #275](https://github.com/ctdoteam1110/ctdozlite/pull/275) bởi `@thanhtrieunguyen`).
+- **Làm mờ mã QR hết hạn & kênh cập nhật Beta tự chọn:** Làm mờ mã QR khi hết hạn để tránh quét nhầm trên màn hình đăng nhập; hỗ trợ bật/tắt nhận bản thử nghiệm (`receive_beta_updates`) trong Cài đặt.
+
+### Bảo mật & Cô lập dữ liệu đa tài khoản
+
+- **Mã hoá phiên đăng nhập cục bộ (`session_vault`):** Bảo vệ thông tin phiên bằng DPAPI trên Windows và khóa theo máy/người dùng trên macOS/Linux thay vì lưu JSON thuần.
+- **SQLite schema v8 + JSON tóm tắt & cô lập đa tài khoản:** Thêm bảng `storage_meta` khóa chủ sở hữu theo UIN (`ensure_storage_owner`), cột `cli_msg_id` cùng bước tự chữa bản ghi trùng và lỗi `sender_id`/`sender_name`, chuyển `accounts/<uin>_threads.json` sang dạng tóm tắt (`messages: []`), gắn `(account, epoch)` cho toàn bộ GUI/worker events, tuần tự hóa ghi nền FIFO và tách cấu hình ghim/tắt thông báo/ẩn/nhãn/thư mục hội thoại theo từng tài khoản.
+
+### Sửa lỗi & Tối ưu RAM / CPU / Đa nền tảng
+
+- **Sửa dán ảnh clipboard trên macOS** ([PR #273](https://github.com/ctdoteam1110/ctdozlite/pull/273) bởi `@NguyenThoaizippro`): Hỗ trợ phím tắt `Cmd+V` (`modifiers.command || modifiers.ctrl || modifiers.mac_cmd`) và trích xuất ảnh từ `NSImage` / `NSBitmapImageRep` pasteboard (ảnh chụp màn hình, TIFF, JPEG → PNG) qua AppKit JXA kèm unit test hồi quy.
+- **Giảm RAM hoạt động xuống ~97 MB Working Set** (`< 100 MB`, tiết kiệm >94% so với Electron) nhờ nén nội dung lạnh bằng Zstd level 9 (`src/mem_compact.rs`), siết ngân sách `texture_lru` (`24 MB` active / `4 MB` tray), tự động dọn `cache/` giới hạn `64 MB`, siết `PRAGMA cache_size = -2000` và gọi OS working-set trim.
+- Sửa bố cục danh sách tài khoản đã lưu trên màn hình đăng nhập, thẻ cuộc gọi, nhãn `Bạn bè`, thông báo Toast góc trên-phải và dọn gọn kho mã nguồn (`web-bundle/`, gom `re-notes/` vào `docs/re-notes/`).
+
+### Cảm ơn đóng góp
+
+Cảm ơn [@Keinamvy](https://github.com/Keinamvy) ([PR #274](https://github.com/ctdoteam1110/ctdozlite/pull/274)), [@NguyenThoaizippro](https://github.com/NguyenThoaizippro) ([PR #273](https://github.com/ctdoteam1110/ctdozlite/pull/273)) và [@thanhtrieunguyen](https://github.com/thanhtrieunguyen) ([PR #269](https://github.com/ctdoteam1110/ctdozlite/pull/269), [PR #275](https://github.com/ctdoteam1110/ctdozlite/pull/275)) đã đóng góp mã nguồn và kiểm thử cho bản phát hành `v0.1.7`.
+
 ## [0.1.7-beta] - 2026-12-11
 
 > **Bản thử nghiệm (Pre-release / Beta):** Phát hành cho người dùng muốn trải nghiệm sớm các tối ưu RAM, bảo mật và trình xem trước tài liệu mới. Bản này **không tự động nhắc cập nhật** cho người dùng bản ổn định (`0.1.6`).
