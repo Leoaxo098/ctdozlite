@@ -16,11 +16,18 @@ ElectronやChromiumを一切使わず、純**Rust**（`eframe`/`egui` + `ratatui
 
 ---
 
-## ⚡ パフォーマンス比較 (`v0.1.4`)
+## v0.1.8 の主な新機能
+
+- **OpenH264 通話・ビデオ通話の全面強化:** 受信映像および PIP のネイティブ OpenH264 デコード（縦向き最大 1080p 対応）、GOP 内 P-frame 順序を保つ低遅延 `640×480 @ 24fps` 送信、音声遅延修正、RTCP `SR+SDES`・TWCC フィードバック・Audio/Video NACK 再送・Opus FEC、本番環境ログ秘匿に対応。
+- **アプリ内ダイレクト画像印刷ウィンドウ (`#277`):** WYSIWYG プレビュー、回転・反転、DPI 推定、8 種用紙サイズ、`1`/`2`/`4`/`9` 分割レイアウト、文書モード、PNG 保存、Win32 GDI / CUPS `lp` 直接印刷を搭載。
+- **同期・履歴・UI 安定性修正:** グループ ID 正規化移行 ([#296](https://github.com/ctdoteam1110/ctdozlite/pull/296))、Sync V2 WebSocket 復旧と `502` 重複抑制 ([#295](https://github.com/ctdoteam1110/ctdozlite/pull/295))、再起動後のグループ履歴復元 ([#264](https://github.com/ctdoteam1110/ctdozlite/pull/264))、メッセージ統合時のスクロール固定 ([#270](https://github.com/ctdoteam1110/ctdozlite/pull/270))、改行保持修正 ([#292](https://github.com/ctdoteam1110/ctdozlite/pull/292))、設定フォルダ選択の非同期化 ([#283](https://github.com/ctdoteam1110/ctdozlite/pull/283))。
+- **前版 `v0.1.7` の基盤機能:** 純Rust製 iOS Sync V2 ([#274](https://github.com/ctdoteam1110/ctdozlite/pull/274))、macOS `Cmd+V` 貼り付け ([#273](https://github.com/ctdoteam1110/ctdozlite/pull/273))、ミュート双方向同期・`download_dir` 対応 ([#269](https://github.com/ctdoteam1110/ctdozlite/pull/269), [#275](https://github.com/ctdoteam1110/ctdozlite/pull/275))、`session_vault` 暗号化、SQLite v8 分離、40+形式プレビュー。
+
+## ⚡ パフォーマンス比較 (`v0.1.8`)
 
 | 指標 (Windows 11, `--release`) | 公式 Electron 版 | `ctdozlite` (Rust Native) |
 | :--- | :--- | :--- |
-| **待機時 RAM (Working Set)** | 1,800 – 1,975 MB | **約 156 MB** *(Private: 約 62–80 MB、91%以上削減)* |
+| **待機時 RAM (Working Set)** | 1,800 – 1,975 MB | **約 97 MB** *(94%以上削減)* |
 | **常駐プロセス数** | 7 プロセス | **単一ネイティブプロセス (1個)** |
 | **ウィンドウ起動時間** | 2.5 – 4.0 秒 | **約 0.04 – 0.15 秒** |
 | **ランタイム依存** | Chromium + Node.js | **純ネイティブバイナリ**（ビデオ通話のみ `ffmpeg` 任意） |
@@ -29,8 +36,8 @@ ElectronやChromiumを一切使わず、純**Rust**（`eframe`/`egui` + `ratatui
 
 ## ✨ 主な特徴
 
-- **リアルタイムチャット＆メディア:** 1対1・グループ・My Cloud、引用返信、転送、リアクション、グループ投票（Polls）、UTF-16 `@メンション`、`Ctrl+V` 画像貼り付け、スタンプ候補表示、PDF/Office/CSV 内蔵プレビュー。
-- **デュアル履歴同期 (Sync V2 / V1):** Wasmtime による iOS Sync V2（`libzproto_wasm`）と Android Sync V1（RSA-2048 + AES-256 + LZMA2）の自動フォールバック。
+- **リアルタイムチャット＆メディア:** 1対1・グループ・My Cloud、引用返信、転送、リアクション、グループ投票（Polls）、UTF-16 `@メンション`、`Ctrl+V` / `Cmd+V` 画像貼り付け、スタンプ候補表示、40+形式の PDF/SVG/Office/圧縮/コード 内蔵プレビュー。
+- **デュアル履歴同期 (Sync V2 / V1):** 純Rust製 iOS Sync V2（`#274`、デフォルトで Wasmtime 不要）と Android Sync V1（RSA-2048 + AES-256 + LZMA2）の自動フォールバック。
 - **3層ストレージ管理＆マルチアカウント:** アカウント別 SQLite WAL（`accounts/<uin>_history.db`）、**メディア / キャッシュ / システム**容量の可視化・一括削除・保存先フォルダ移動。
 - **4桁PINロック＆システムトレイ:** クイックロック（`Ctrl+L`）、アイドル/スリープ時の自動ロック、通知内容の秘匿、Windows/Linux トレイ常駐。
 - **純Rust製 VoIP ＆ デュアルUI:** ZRTP・Opus音声・H.264映像通話、GUI（`egui`）/ TUI（`ratatui`）、ローカル REST/MCP サーバー、Rhai スクリプト、Telegram 双方向ブリッジ。
@@ -71,7 +78,7 @@ CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo build --release --locked --bin ctdozlite
 ![セキュリティ警告 — セッション鍵とローカルデータ保護](../assets/security-ja.svg)
 
 > [!CAUTION]
-> - **セッション鍵の厳重管理 ([`SESSION_SECURITY.md`](../../SESSION_SECURITY.md)):** `session.json` には再認証なしでアカウントへアクセスできる `zpw_sek` / `zpw_enk` が含まれます。`session.json`、`*.db`、`app_settings.json`、`*.log` を**絶対に共有・Issue添付・Gitコミットしないでください**。漏洩時はスマホ版 Zalo から直ちにセッションを解除してください。
+> - **セッション鍵の厳重管理 ([`SESSION_SECURITY.md`](../../SESSION_SECURITY.md)):** `session.json`（`v0.1.7` より `session_vault` により暗号化保存 — Windows DPAPI / macOS・Linux 環境鍵）には再認証なしでアカウントへアクセスできる `zpw_sek` / `zpw_enk` が含まれます。`session.json`、`*.db`、`app_settings.json`、`*.log` を**絶対に共有・Issue添付・Gitコミットしないでください**。漏洩時はスマホ版 Zalo から直ちにセッションを解除してください。
 > - **ローカルファースト設計:** デフォルトの通信先は公式 Zalo サーバーのみです。**AIアシスタント**や **Telegram ブリッジ**をご自身で有効化した場合に限り、指定先へデータが送信されます。
 
 ---
@@ -83,9 +90,9 @@ CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo build --release --locked --bin ctdozlite
 | **TIPC1110** | [@TIPC1110](https://github.com/TIPC1110) | コア設計、VoIPエンジン、`egui` 基盤、連絡先/フィード、PINロック、3層ストレージ管理、リリース |
 | **Đỗ Trung Thành** | [@thanhdo1110](https://github.com/thanhdo1110) | モジュラーGUI、Atom One Dark、MCP/REST API、予約送信、自動更新、25件以上のIssue修正 |
 | **Thuong Tin** | [@thuongtin](https://github.com/thuongtin) | 10件のPR: `--data-dir`、macOSヘルパー、アトミック保存、メディアキャッシュ、メッセージID重複排除 |
-| **コミュニティ主要貢献者** | [@cuongdm75](https://github.com/cuongdm75) · [@Fin12n](https://github.com/Fin12n) · [@hoanglong149](https://github.com/hoanglong149) · [@ngxccc](https://github.com/ngxccc) · [@TraiNguyenVan](https://github.com/TraiNguyenVan) · [@ducseul](https://github.com/ducseul) · [@gr219](https://github.com/gr219) · [@GrootTheDeveloper](https://github.com/GrootTheDeveloper) · [@minhngoc2512](https://github.com/minhngoc2512) · [@Leoaxo098](https://github.com/Leoaxo098) · [@ziq3](https://github.com/ziq3) | Wasmtime Sync V2、TUI LLMエージェント、Telegram連携、ファイルカード/転送、Linux IME、マルチアカウント、トレイ、Twemoji＆投票 |
+| **コミュニティ主要貢献者** | [@cuongdm75](https://github.com/cuongdm75) · [@Fin12n](https://github.com/Fin12n) · [@hoanglong149](https://github.com/hoanglong149) · [@ngxccc](https://github.com/ngxccc) · [@TraiNguyenVan](https://github.com/TraiNguyenVan) · [@ducseul](https://github.com/ducseul) · [@gr219](https://github.com/gr219) · [@GrootTheDeveloper](https://github.com/GrootTheDeveloper) · [@minhngoc2512](https://github.com/minhngoc2512) · [@Leoaxo098](https://github.com/Leoaxo098) · [@ziq3](https://github.com/ziq3) · [@NamGTitm](https://github.com/NamGTitm) · [@Keinamvy](https://github.com/Keinamvy) · [@NguyenThoaizippro](https://github.com/NguyenThoaizippro) · [@thanhtrieunguyen](https://github.com/thanhtrieunguyen) · [@teexiii](https://github.com/teexiii) · [@Trinity030-dev](https://github.com/Trinity030-dev) · [@bangpham9706](https://github.com/bangpham9706) · [@khonloi](https://github.com/khonloi) | 純Rust Sync V2（`#274`）、macOS `Cmd+V`/`NSImage`（`#273`）、ミュート同期＆`download_dir`（`#269`, `#275`）、画像ズーム25%調整（`#282`）、Sync V2 / TUI LLMエージェント / Telegram連携（`@hoanglong149`）、ファイルカード/転送、Linux IME、マルチアカウント、トレイ、Twemoji＆投票 |
 
-👉 全 **117名以上の貢献者一覧**: **[Contributors Wall](https://ctdozlite.ctdo.net/contributors.html)**。
+👉 全 **124名以上の貢献者一覧**: **[Contributors Wall](https://ctdozlite.ctdo.net/contributors.html)**。
 
 ---
 
@@ -94,7 +101,7 @@ CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo build --release --locked --bin ctdozlite
 数千万人のユーザーを支えるプラットフォームを構築された **VNG Corporation** および **Zalo** 開発チームに深く敬意と感謝を表します。
 
 - **独自実装と商標について:** すべてのコードはプロトコル互換性研究のため Rust でゼロから記述されており、リリース物に Zalo の固有バイナリは含まれません。`Zalo` の名称は互換対象を示す記述的用途にのみ使用しています。
-- **第三者素材および72時間以内の対応:** 研究参照用の `web-bundle/` およびテスト用スタンプ `src/assets/ami_fat_cat/` は権利者の要請があり次第直ちに削除し、VNG/Zalo や権利者からの正当な要請には **72時間以内に回答・対応**します。
+- **第三者素材および72時間以内の対応:** テスト用スタンプ `src/assets/ami_fat_cat/` は権利者の要請があり次第直ちに削除し（旧 `web-bundle/` ディレクトリはリポジトリから完全削除済み）、VNG/Zalo や権利者からの正当な要請には **72時間以内に回答・対応**します。
 
 ## 📜 ライセンス
 

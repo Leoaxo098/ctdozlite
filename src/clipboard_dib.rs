@@ -145,7 +145,7 @@ pub(crate) fn validate_dib(bytes: &[u8]) -> Result<()> {
 /// Decode a packed 24/32-bit DIB after the clipboard handle has been unlocked.
 /// # Errors
 /// Rejects invalid dimensions, compression, masks or missing pixel bytes before allocating pixels.
-pub(crate) fn decode_dib(bytes: &[u8]) -> Result<image::RgbaImage> {
+pub fn decode_dib(bytes: &[u8]) -> Result<image::RgbaImage> {
     let Layout {
         width,
         height,
@@ -187,4 +187,116 @@ pub(crate) fn decode_dib(bytes: &[u8]) -> Result<image::RgbaImage> {
         }
     }
     Ok(image)
+}
+
+/// Encode tightly packed `width x height` RGBA8 pixels into a 32-bit `BI_RGB` bottom-up DIB
+/// (`BITMAPINFOHEADER` 40 bytes + BGRA rows) compatible with Win32 `CF_DIB`.
+///
+/// # Errors
+/// Rejects zero or oversized dimensions (`> 8192` per axis or `> MAX_PIXELS` total) and
+/// RGBA buffers whose byte length does not match `width * height * 4`.
+pub fn encode_dib_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
+    ensure!(
+        width > 0 && width <= 8192 && height > 0 && height <= 8192,
+        "Kích thước ảnh clipboard không hợp lệ"
+    );
+    let w = width as usize;
+    let h = height as usize;
+    let pixel_count = w
+        .checked_mul(h)
+        .filter(|&n| n <= MAX_PIXELS)
+        .context("Ảnh clipboard quá nhiều điểm ảnh")?;
+    let pixel_bytes = pixel_count
+        .checked_mul(4)
+        .context("Kích thước pixel clipboard tràn")?;
+    ensure!(
+        rgba.len() == pixel_bytes,
+        "Độ dài dữ liệu pixel RGBA không khớp kích thước ảnh"
+    );
+    let total_bytes = 40usize
+        .checked_add(pixel_bytes)
+        .filter(|&n| n <= MAX_RAW)
+        .context("Clipboard bitmap vượt quá kích thước cho phép")?;
+
+    let mut out = Vec::with_capacity(total_bytes);
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(width as i32).to_le_bytes());
+    out.extend_from_slice(&(height as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+
+    let row_bytes = w * 4;
+    for dst_row in 0..h {
+        let src_y = h - 1 - dst_row;
+        let row = &rgba[src_y * row_bytes..(src_y + 1) * row_bytes];
+        for px in row.as_chunks::<4>().0 {
+            out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+        }
+    }
+    Ok(out)
+}
+
+/// Decode encoded image bytes (PNG/JPEG/WebP/GIF/BMP/etc.) into `(png_bytes, dib_bytes)` ready
+/// for OS clipboard placement.
+///
+/// # Errors
+/// Rejects empty, oversized, corrupt, or dimension-exceeding inputs.
+pub fn encode_image_bytes_for_clipboard(raw_bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    use image::ImageEncoder;
+
+    ensure!(!raw_bytes.is_empty(), "Dữ liệu hình ảnh trống");
+    ensure!(
+        raw_bytes.len() <= MAX_RAW,
+        "Dữ liệu hình ảnh vượt quá giới hạn cho phép"
+    );
+
+    let rgba = match image::load_from_memory(raw_bytes) {
+        Ok(dyn_img) => {
+            let w = dyn_img.width();
+            let h = dyn_img.height();
+            ensure!(
+                w > 0 && w <= 8192 && h > 0 && h <= 8192,
+                "Kích thước ảnh clipboard không hợp lệ"
+            );
+            ensure!(
+                (w as usize)
+                    .checked_mul(h as usize)
+                    .is_some_and(|n| n <= MAX_PIXELS),
+                "Ảnh clipboard quá nhiều điểm ảnh"
+            );
+            dyn_img.into_rgba8()
+        }
+        Err(primary_err) => {
+            let is_jxl = raw_bytes.starts_with(&[0xff, 0x0a])
+                || raw_bytes.starts_with(&[0, 0, 0, 12, b'J', b'X', b'L', b' ', 13, 10, 135, 10]);
+            if is_jxl {
+                crate::backup::decode_backup_image(raw_bytes)
+                    .with_context(|| format!("Không thể giải mã hình ảnh: {primary_err}"))?
+            } else {
+                return Err(primary_err).context("Không thể giải mã hình ảnh");
+            }
+        }
+    };
+
+    let (width, height) = rgba.dimensions();
+    let dib_bytes = encode_dib_rgba(width, height, rgba.as_raw())?;
+
+    let mut png_bytes = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new(&mut png_bytes);
+    encoder
+        .write_image(
+            rgba.as_raw(),
+            width,
+            height,
+            image::ExtendedColorType::Rgba8,
+        )
+        .context("Không thể mã hóa PNG cho bộ nhớ tạm")?;
+
+    Ok((png_bytes, dib_bytes))
 }

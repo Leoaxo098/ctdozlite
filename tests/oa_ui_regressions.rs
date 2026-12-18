@@ -200,6 +200,103 @@ fn reply_to_thumb_persists_across_store_roundtrip() {
 }
 
 #[test]
+fn oa_card_and_clamped_banners_do_not_shift_stream_left() {
+    use eframe::egui;
+    use zalo_rust::chat::{ChatMessage, OaCardButton, OaRichCard};
+    use zalo_rust::gui::{
+        render_chat_stream_frame, render_clamped_centered_banner, render_oa_card_for_test,
+        ChatStreamFrameOpts,
+    };
+
+    let oa_msg = ChatMessage {
+        id: "oa_msg_1".to_string(),
+        sender: "Trợ lý Kiki".to_string(),
+        text: "Kiki Auto ra mắt 2 tính năng mới".to_string(),
+        ts: 1_797_400_000_000,
+        is_outgoing: false,
+        ..Default::default()
+    };
+    let oa_card = OaRichCard {
+        card_type: "zinstant".to_string(),
+        source_label: Some("Zalo Official Account • Rất dài không ngắt dòng để thử tràn khung".to_string()),
+        title: Some("Kiki Auto ra mắt 2 tính năng mới trên xe hơi".to_string()),
+        description: Some("Mô tả chi tiết bài viết OA với nội dung đủ dài để wrap gọn trong thẻ.".to_string()),
+        buttons: vec![
+            OaCardButton {
+                label: "Xem video".to_string(),
+                action: Some("oa.open.url".to_string()),
+                url: Some("https://example.invalid/video".to_string()),
+            },
+            OaCardButton {
+                label: "Xem bài viết".to_string(),
+                action: Some("oa.open.url".to_string()),
+                url: Some("https://example.invalid/post".to_string()),
+            },
+        ],
+        ..Default::default()
+    };
+
+    for (viewport_w, label) in [(1000.0_f32, "standard"), (240.0_f32, "narrow")] {
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(viewport_w, 720.0),
+            )),
+            ..Default::default()
+        };
+        let mut host_rect = egui::Rect::NOTHING;
+        let mut stream_min_x = 0.0_f32;
+        let mut card_rect = egui::Rect::NOTHING;
+        let _ = ctx.run(raw_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let central_rect = ui.max_rect();
+                let tid = format!("oa_{label}");
+                let (hr, smx, _) = render_chat_stream_frame(
+                    ui,
+                    ChatStreamFrameOpts {
+                        central_rect,
+                        thread_id: &tid,
+                        msg_area_height: 600.0,
+                        force_snap: true,
+                        jump_active: false,
+                    },
+                    |ui, stream_w| {
+                        render_clamped_centered_banner(ui, stream_w, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(
+                                        "Không tìm thấy tin nhắn nào khớp từ khóa \"khong_tim_thay_chuoi_rat_dai_khong_dau_cach_1234567890_abcdefghijklmnopqrstuvwxyz\".",
+                                    ),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    },
+                    |ui| {
+                        card_rect = render_oa_card_for_test(ui, &oa_msg, &oa_card, true);
+                    },
+                );
+                host_rect = hr;
+                stream_min_x = smx;
+            });
+        });
+
+        assert!(
+            stream_min_x >= host_rect.min.x + 17.5,
+            "[{label}] stream_min_x ({stream_min_x}) shifted left of host_rect.min.x + margin ({})",
+            host_rect.min.x + 18.0
+        );
+        assert!(
+            card_rect.min.x >= host_rect.min.x + 17.5,
+            "[{label}] OA card rect min.x ({}) shifted left and clipped at {}",
+            card_rect.min.x,
+            host_rect.min.x
+        );
+    }
+}
+
+#[test]
 fn jxl_and_jpg_share_canonical_thumb_url() {
     let jxl = "https://example.invalid/gr/jxl/test/fixture.jxl";
     let jpg = "https://example.invalid/gr/jpg/test/fixture.jpg";

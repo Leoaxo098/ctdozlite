@@ -148,7 +148,9 @@ pub(super) fn render_poll_card(
 ) -> Option<PollCardAction> {
     let mut action = None;
     let avail_w = ui.available_width();
-    let card_w = (avail_w - 24.0).clamp(160.0, CARD_MAX_W);
+    let min_w = 160.0_f32.min(CARD_MAX_W);
+    let max_w = CARD_MAX_W.max(min_w);
+    let card_w = (avail_w - 24.0).clamp(min_w, max_w);
     ui.horizontal(|ui| {
         ui.add_space(((avail_w - card_w) * 0.5).max(0.0));
         egui::Frame::none()
@@ -181,8 +183,7 @@ pub(super) fn render_poll_card(
                         .wrap(),
                     );
                     match (state, detail) {
-                        (_, Some(d)) => {
-                            let st = state.expect("detail implies state");
+                        (Some(st), Some(d)) => {
                             if let Some(a) =
                                 render_poll_body(ui, d, st, my_uid, names, pal, now_ms, inner_w)
                             {
@@ -291,7 +292,6 @@ fn render_poll_body(
         if selected || (resp.hovered() && can_click) {
             painter.rect_stroke(rect, rounding, Stroke::new(1.0_f32, pal.primary));
         }
-        // Selector: a circle for single choice, a rounded square for multi choice.
         let mark_c = Pos2::new(rect.left() + 16.0, rect.center().y);
         let mark_r = 7.0;
         let mark_rect = Rect::from_center_size(mark_c, Vec2::splat(mark_r * 2.0));

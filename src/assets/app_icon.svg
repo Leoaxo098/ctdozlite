@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#0072FF" />
+      <stop offset="100%" stop-color="#005CF2" />
+    </linearGradient>
+
+    <linearGradient id="cyan" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#00C4FF" />
+      <stop offset="100%" stop-color="#009EFF" />
+    </linearGradient>
+
+    <linearGradient id="zShadeDiag" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F1F5F9" />
+      <stop offset="100%" stop-color="#D7E0EB" />
+    </linearGradient>
+
+    <linearGradient id="zShadeBot" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#CFD8E3" />
+      <stop offset="60%" stop-color="#E6ECF2" />
+      <stop offset="100%" stop-color="#FFFFFF" />
+    </linearGradient>
+  </defs>
+
+  
+  <rect width="512" height="512" rx="116" fill="url(#bg)" />
+
+  
+  <path d="M 406 114
+       A 206 206 0 0 0 91 374
+       L 246 195
+       L 104 336
+       A 175 175 0 0 1 359 114
+       Z" fill="#FFFFFF" />
+
+  
+  <path d="M 426 141
+       A 206 206 0 0 1 135 419
+       L 168 401
+       A 175 175 0 0 0 404 164
+       Z" fill="#FFFFFF" />
+
+  
+  <path d="M 68 178
+       C 94 114, 156 72, 234 65
+       C 162 84, 108 124, 68 178
+       Z" fill="url(#cyan)" />
+  <path d="M 80 264
+       C 74 176, 120 106, 198 76
+       C 128 118, 92 184, 80 264
+       Z" fill="url(#cyan)" />
+
+  
+  <path d="M 432 238
+       C 438 334, 374 416, 280 440
+       C 362 406, 418 330, 432 238
+       Z" fill="url(#cyan)" />
+  <path d="M 450 322
+       C 424 388, 360 434, 280 440
+       C 356 420, 414 378, 450 322
+       Z" fill="url(#cyan)" />
+
+  
+  <path d="M 420 131
+       L 428 142
+       L 260 308
+       Z" fill="url(#cyan)" />
+
+  
+  <path d="M 111 434
+       C 148 386, 214 376, 290 383
+       C 214 390, 152 404, 111 434
+       Z" fill="url(#cyan)" />
+
+  
+  <path d="M 184 130
+       L 401 130
+       L 225 324
+       L 378 324
+       L 340 368
+       L 234 368
+       C 156 368, 108 400, 78 464
+       C 84 402, 114 354, 158 308
+       L 285 178
+       L 141 178
+       Z" fill="#FFFFFF" />
+
+  
+  <path d="M 392 136
+       L 225 324
+       L 176 341
+       Z" fill="url(#zShadeDiag)" />
+
+  
+  <path d="M 78 464
+       C 110 382, 166 346, 240 346
+       L 358 346
+       L 340 368
+       L 234 368
+       C 156 368, 108 400, 78 464
+       Z" fill="url(#zShadeBot)" />
+
+  
+  <path d="M 388 138
+       L 334 166
+       L 216 298
+       Z" fill="url(#cyan)" />
+</svg>

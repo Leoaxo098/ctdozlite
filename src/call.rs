@@ -299,7 +299,7 @@ pub fn build_make_call_payload(
 
 fn voice_call_domain(s: &Session) -> &str {
     if s.domains.voice_call.is_empty() {
-        "https://voicecall-wpa.chat.zalo.me"
+        crate::endpoints::VOICE_CALL
     } else {
         &s.domains.voice_call
     }
@@ -346,12 +346,8 @@ async fn voicecall_get(s: &Session, endpoint_path: &str, payload: &Value) -> Res
             format!("zpw_ver={}&zpw_type={}", ver.trim(), ty.trim())
         })
         .unwrap_or_else(|| s.common_params());
-    let url = format!(
-        "{}{endpoint_path}?{}&params={encoded}",
-        voice_call_domain(s).trim_end_matches('/'),
-        zpw
-    );
-    let resp = s.get(&url).await?;
+    let path_and_query = format!("{endpoint_path}?{zpw}&params={encoded}");
+    let resp = s.get_endpoint("voice_call", &path_and_query).await?;
     let decrypted = s.maybe_decrypt(resp, s.session_key_bytes()).await;
     if let Some(code) = decrypted.get("error_code").and_then(Value::as_i64) {
         if code != 0 {
@@ -402,11 +398,22 @@ pub async fn upgrade_session_for_group_call(s: &Session) -> Result<()> {
     Ok(())
 }
 
+/// Return `true` when verbose call tracing (`call_trace.log` and `[call]` stderr output) is enabled.
+pub fn call_trace_enabled() -> bool {
+    crate::logger::is_dev_mode()
+        || std::env::var("ZALO_CALL_TRACE")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+}
+
 /// Append a diagnostic line to `call_trace.log` (current directory) and mirror it to stderr.
 ///
 /// The trace contains decrypted signaling payloads (call ids, session ids, RTP addresses),
 /// so treat `call_trace.log` like `session.json`: never commit it.
 pub fn trace_line(tag: &str, body: impl AsRef<str>) {
+    if !call_trace_enabled() {
+        return;
+    }
     use std::io::Write;
     let body = body.as_ref();
     let ts = crate::login::unix_now();
@@ -432,6 +439,78 @@ pub async fn dispatch_send_signal(s: &Session, command: i64, n: &Value) -> Resul
     result
 }
 
+/// Build the request JSON payload for `/api/voicecall/requestcall` (`401`).
+pub fn build_requestcall_401_body(n: &Value, imei: &str) -> Value {
+    let has_media = n
+        .get("extendData")
+        .filter(|v| !v.is_null() && v.as_str() != Some(""))
+        .is_some();
+    if has_media {
+        json!({
+            "callId": n.get("callId").cloned().unwrap_or(json!(0)),
+            "calleeId": n.get("calleeId").cloned().unwrap_or(json!("")),
+            "codec": n.get("codec").cloned().unwrap_or(json!("[]")),
+            "extendData": n.get("extendData").cloned().unwrap_or(json!("")),
+            "rtcpAddress": n.get("rtcpAddress").cloned().unwrap_or(json!("")),
+            "rtpAddress": n.get("rtpAddress").cloned().unwrap_or(json!("")),
+            "session": n.get("session").cloned().unwrap_or(json!("")),
+        })
+    } else {
+        json!({
+            "calleeId": n.get("calleeId").cloned().unwrap_or(json!("")),
+            "callId": n.get("callId").cloned().unwrap_or(json!(0)),
+            "codec": n.get("codec").cloned().unwrap_or(json!("[]")),
+            "typeRequest": n
+                .get("typeRequest")
+                .or_else(|| n.get("type"))
+                .cloned()
+                .unwrap_or(json!(1)),
+            "imei": imei,
+        })
+    }
+}
+
+/// Format a call initialization (`401`) error cleanly for UI banners and chat history
+/// with any URL query tokens (`params=...`) redacted and transient transport errors summarized.
+pub fn format_call_init_error(err: &anyhow::Error) -> String {
+    let summary = crate::session::format_transport_error(err);
+    let is_transport = err
+        .chain()
+        .any(|c| c.downcast_ref::<reqwest::Error>().is_some())
+        || summary.contains("error sending request");
+    if is_transport {
+        let concise = if summary.chars().count() > 140 {
+            let cut: String = summary.chars().take(140).collect();
+            format!("{cut}…")
+        } else {
+            summary
+        };
+        format!("Không thể kết nối máy chủ cuộc gọi ({concise})")
+    } else {
+        summary
+    }
+}
+
+/// Wire value for `12006 /api/voicecall/conf` `isOnMic`.
+/// Official ZaloCall passes `isMute` directly (`1` = muted, `0` = mic active, `-1` = unchanged).
+pub fn conf_is_on_mic_wire_value(is_on_mic: bool) -> i64 {
+    if is_on_mic {
+        0
+    } else {
+        1
+    }
+}
+
+/// Wire value for `12098 /api/voicecall/group/broadcast` `audioState`
+/// (`1` = mic active, `0` = muted).
+pub fn group_audio_state_wire_value(is_on_mic: bool) -> i64 {
+    if is_on_mic {
+        1
+    } else {
+        0
+    }
+}
+
 async fn dispatch_send_signal_inner(s: &Session, command: i64, n: &Value) -> Result<Value> {
     // Outbound-dial lock: `401`/`416` are the only commands that create a call record server-side,
     // so refusing them here covers the GUI, `call_probe` and any future caller in one place.
@@ -449,36 +528,7 @@ async fn dispatch_send_signal_inner(s: &Session, command: i64, n: &Value) -> Res
     match command {
         // 401 -> cmd 11300: `/api/voicecall/requestcall`
         401 => {
-            // The server pushes the callee invite at *this* request, so the media description has
-            // to ride on the 401: the official client sends `extendData` (with its cached relay in
-            // `serverAddr`), `rtpAddress`, `rtcpAddress` and its own `session` here — and nothing
-            // else. The desktop body has exactly these seven keys: no `typeRequest`, no `imei`,
-            // no `subCommand` (`subCommand:3` belongs to the 416 only). Extra keys made the
-            // backend degrade the invite (`params.status=5`, `extendData` stripped).
-            let has_media = n
-                .get("extendData")
-                .filter(|v| !v.is_null() && v.as_str() != Some(""))
-                .is_some();
-            let body = if has_media {
-                json!({
-                    "callId": n.get("callId").cloned().unwrap_or(json!(0)),
-                    "calleeId": n.get("calleeId").cloned().unwrap_or(json!("")),
-                    "codec": n.get("codec").cloned().unwrap_or(json!("[]")),
-                    "extendData": n.get("extendData").cloned().unwrap_or(json!("")),
-                    "rtcpAddress": n.get("rtcpAddress").cloned().unwrap_or(json!("")),
-                    "rtpAddress": n.get("rtpAddress").cloned().unwrap_or(json!("")),
-                    "session": n.get("session").cloned().unwrap_or(json!("")),
-                })
-            } else {
-                // Legacy path (no cached relay yet): keep the original minimal dial body.
-                json!({
-                    "calleeId": n.get("calleeId").cloned().unwrap_or(json!("")),
-                    "callId": n.get("callId").cloned().unwrap_or(json!(0)),
-                    "codec": n.get("codec").cloned().unwrap_or(json!("[]")),
-                    "typeRequest": n.get("type").cloned().unwrap_or(json!(1)),
-                    "imei": s.imei,
-                })
-            };
+            let body = build_requestcall_401_body(n, &s.imei);
             voicecall_get(s, "/api/voicecall/requestcall", &body).await
         }
         // 416 -> cmd 11301: `/api/voicecall/request`
@@ -618,7 +668,7 @@ async fn dispatch_send_signal_inner(s: &Session, command: i64, n: &Value) -> Res
                 "calleeId": n.get("calleeId").cloned().unwrap_or(json!("")),
                 "callId": n.get("callId").cloned().unwrap_or(json!(0)),
                 "isOnCam": n.get("isOnCam").cloned().unwrap_or(json!(0)),
-                "isOnMic": n.get("isOnMic").cloned().unwrap_or(json!(1)),
+                "isOnMic": n.get("isOnMic").cloned().unwrap_or(json!(0)),
                 "data": n.get("data").cloned().unwrap_or(json!("")),
             });
             voicecall_get(s, "/api/voicecall/conf", &body).await
@@ -1015,19 +1065,102 @@ pub fn extract_voip_controls(data_node: &Value) -> Vec<Value> {
     voip_events
 }
 
-/// Poll `lp_control` (`getControllFromPolling`, cmd `99101`) once and return incoming VoIP
-/// control events, real-time conversation mute/unmute events, typing indicators, seen events,
-/// and mobile sync control events (`transfer_msg` / `syncmsgmb` / `transfer_sync2`).
-pub async fn poll_control_events(
+/// Decoded control events returned by a single `lp_control` long-poll cycle.
+#[derive(Debug, Default)]
+pub struct PolledControlEvents {
+    pub voip: Vec<Value>,
+    pub mute: Vec<crate::chat::MuteControlEvent>,
+    pub typing: Vec<crate::chat::TypingEvent>,
+    pub seen: Vec<crate::chat::SeenEvent>,
+    pub sync: Vec<crate::chat::SyncControlEventV2>,
+    pub archived_chat: Vec<crate::chat::ArchivedChatControlEvent>,
+    pub archived_chat_status: Vec<crate::chat::ArchivedChatStatusEvent>,
+    /// True on an initial-cursor poll when historical `my_settings` events contained
+    /// `archived_chat_status`, signalling the worker to run an authoritative GET instead of
+    /// applying historical replay values directly.
+    pub archived_status_needs_resync: bool,
+    /// True on an initial-cursor poll when historical `mute` events were present, signalling the
+    /// worker to fetch the authoritative `/api/social/profile/getmute` snapshot instead of
+    /// applying stale replay events directly.
+    pub mute_needs_resync: bool,
+}
+
+/// Decode a single `lp_control` response payload into structured control events.
+///
+/// On an initial-cursor poll (`"1"` or `"0"`), historical `archived_chat` events are preserved
+/// only to drive version-guarded authoritative list reconciliation, while `archived_chat_status`
+/// updates are converted into [`PolledControlEvents::archived_status_needs_resync`] so stale
+/// cursor-`1` replay values cannot overwrite current account settings.
+pub fn decode_polled_control_events(
+    data_node: &Value,
+    is_initial_cursor: bool,
+    now_sec: i64,
+) -> PolledControlEvents {
+    let mute = crate::chat::extract_mute_controls(data_node, now_sec);
+    let (typing, seen) = crate::chat::extract_typing_and_seen_controls(data_node);
+    let archived_chat = crate::chat::extract_archived_chat_controls(data_node);
+    let archived_chat_status = crate::chat::extract_archived_chat_status_controls(data_node);
+    if is_initial_cursor {
+        let now_ms = now_sec.saturating_mul(1000);
+        let fresh_invites: Vec<Value> = extract_voip_controls(data_node)
+            .into_iter()
+            .filter(|ev| {
+                let act = ev.get("act").and_then(Value::as_str).unwrap_or("");
+                if !matches!(act, "request" | "group_request") {
+                    return false;
+                }
+                let ev_ts = ev
+                    .get("data")
+                    .and_then(|d| d.get("ts"))
+                    .and_then(|v| {
+                        v.as_i64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                    })
+                    .unwrap_or(0);
+                let ev_ms = if ev_ts > 0 && ev_ts < 10_000_000_000 {
+                    ev_ts * 1000
+                } else {
+                    ev_ts
+                };
+                ev_ms > 0 && now_ms.saturating_sub(ev_ms) <= 45_000
+            })
+            .collect();
+        return PolledControlEvents {
+            voip: fresh_invites,
+            mute: Vec::new(),
+            typing,
+            seen,
+            sync: Vec::new(),
+            archived_chat,
+            archived_chat_status: Vec::new(),
+            archived_status_needs_resync: !archived_chat_status.is_empty(),
+            mute_needs_resync: crate::chat::has_mute_control_items(data_node),
+        };
+    }
+    let sync = crate::chat::extract_sync_control_events_v2(data_node);
+    let voip = extract_voip_controls(data_node);
+    PolledControlEvents {
+        voip,
+        mute,
+        typing,
+        seen,
+        sync,
+        archived_chat,
+        archived_chat_status,
+        archived_status_needs_resync: false,
+        mute_needs_resync: false,
+    }
+}
+
+/// Poll `lp_control` (`getControllFromPolling`, cmd `99101`) once and return all decoded
+/// control events including `archived_chat` and `my_settings` updates.
+///
+/// # Errors
+/// Returns an error when not signed in or when the HTTP request fails.
+pub async fn poll_control_events_full(
     s: &Session,
     state: &mut CtrlPollState,
-) -> Result<(
-    Vec<Value>,
-    Vec<crate::chat::MuteControlEvent>,
-    Vec<crate::chat::TypingEvent>,
-    Vec<crate::chat::SeenEvent>,
-    Vec<crate::chat::MobileSyncControlEvent>,
-)> {
+) -> Result<PolledControlEvents> {
     if s.login.is_none() {
         bail!("chưa đăng nhập");
     }
@@ -1052,57 +1185,47 @@ pub async fn poll_control_events(
     }
     state.update_from_response(data_node);
     crate::chat::dispatch_file_done_controls(data_node);
-    let mute_events = crate::chat::extract_mute_controls(data_node, ts);
-    let (typing_events, seen_events) = crate::chat::extract_typing_and_seen_controls(data_node);
-    if is_initial_cursor {
-        // First poll with cursor "1" syncs `lastActionId`, but preserve any fresh (< 45s) incoming
-        // `request` / `group_request` invite so a call ringing right as the app opens is not dropped.
-        let now_ms = (crate::login::unix_now() * 1000) as i64;
-        let fresh_invites: Vec<Value> = extract_voip_controls(data_node)
-            .into_iter()
-            .filter(|ev| {
-                let act = ev.get("act").and_then(Value::as_str).unwrap_or("");
-                if !matches!(act, "request" | "group_request") {
-                    return false;
-                }
-                let ev_ts = ev
-                    .get("data")
-                    .and_then(|d| d.get("ts"))
-                    .and_then(|v| {
-                        v.as_i64()
-                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                    })
-                    .unwrap_or(0);
-                let ev_ms = if ev_ts > 0 && ev_ts < 10_000_000_000 {
-                    ev_ts * 1000
-                } else {
-                    ev_ts
-                };
-                ev_ms > 0 && now_ms.saturating_sub(ev_ms) <= 45_000
-            })
-            .collect();
-        return Ok((
-            fresh_invites,
-            mute_events,
-            typing_events,
-            seen_events,
-            Vec::new(),
-        ));
-    }
-    let sync_events = crate::chat::extract_mobile_sync_controls(data_node);
-    let events = extract_voip_controls(data_node);
-    if !events.is_empty() {
+    let decode_now = crate::login::unix_now();
+    let events = decode_polled_control_events(data_node, is_initial_cursor, decode_now);
+    if !is_initial_cursor && !events.voip.is_empty() {
         trace_line(
             "CTRL",
             format!(
                 "n={} lastActionId={} raw={}",
-                events.len(),
+                events.voip.len(),
                 state.last_action_id,
                 data_node
             ),
         );
     }
-    Ok((events, mute_events, typing_events, seen_events, sync_events))
+    Ok(events)
+}
+
+/// Poll `lp_control` (`getControllFromPolling`, cmd `99101`) once and return incoming VoIP
+/// control events, real-time conversation mute/unmute events, typing indicators, seen events,
+/// and mobile sync control events (`transfer_msg` / `syncmsgmb` / `transfer_sync2`).
+pub async fn poll_control_events(
+    s: &Session,
+    state: &mut CtrlPollState,
+) -> Result<(
+    Vec<Value>,
+    Vec<crate::chat::MuteControlEvent>,
+    Vec<crate::chat::TypingEvent>,
+    Vec<crate::chat::SeenEvent>,
+    Vec<crate::chat::MobileSyncControlEvent>,
+)> {
+    let batch = poll_control_events_full(s, state).await?;
+    Ok((
+        batch.voip,
+        batch.mute,
+        batch.typing,
+        batch.seen,
+        batch
+            .sync
+            .into_iter()
+            .filter_map(crate::chat::SyncControlEventV2::into_legacy)
+            .collect(),
+    ))
 }
 
 /// Poll `lp_control` (`getControllFromPolling`, cmd `99101`) once and return any incoming VoIP control events.
@@ -2732,9 +2855,10 @@ impl CallBridge {
                                         let resp_401 = dispatch_send_signal(&s_cl, 401, &req_401)
                                             .await
                                             .map_err(|e| {
+                                                let clean = format_call_init_error(&e);
                                                 (
                                                     -1_i64,
-                                                    format!("Lỗi khởi tạo cuộc gọi (401): {e}"),
+                                                    format!("Lỗi khởi tạo cuộc gọi (401): {clean}"),
                                                 )
                                             })?;
                                         let status_401 = resp_401
@@ -3040,14 +3164,7 @@ impl CallBridge {
                                     });
                                     let _ = dispatch_send_signal(&s_snap, 407, &req_407).await;
                                     // Probe UDP relay + ZRTP (logic cũ chuyển từ invite sang).
-                                    let (
-                                        relay_src,
-                                        from_u,
-                                        part_u,
-                                        is_vid,
-                                        sess_raw,
-                                        grp_u32,
-                                    ) = {
+                                    let (relay_src, from_u, part_u, is_vid, sess_raw, grp_u32) = {
                                         let g = active_clone.lock().await;
                                         match g.as_ref() {
                                             Some(s) => (
@@ -3061,25 +3178,21 @@ impl CallBridge {
                                             None => return,
                                         }
                                     };
-                                    let (
-                                        udp_rtp_sock,
-                                        udp_rtcp_sock,
-                                        keepalive_abort,
-                                        zrtp_probe,
-                                    ) = start_zrtp_udp_relay_session_with_probe(
-                                        &relay_src,
-                                        from_u,
-                                        part_u,
-                                        cid as u32,
-                                        false,
-                                        &sess_raw,
-                                        if grp && grp_u32 != 0 {
-                                            Some(grp_u32)
-                                        } else {
-                                            None
-                                        },
-                                    )
-                                    .await;
+                                    let (udp_rtp_sock, udp_rtcp_sock, keepalive_abort, zrtp_probe) =
+                                        start_zrtp_udp_relay_session_with_probe(
+                                            &relay_src,
+                                            from_u,
+                                            part_u,
+                                            cid as u32,
+                                            false,
+                                            &sess_raw,
+                                            if grp && grp_u32 != 0 {
+                                                Some(grp_u32)
+                                            } else {
+                                                None
+                                            },
+                                        )
+                                        .await;
                                     let (
                                         mut rtp_ip,
                                         mut rtcp_ip,
@@ -3130,13 +3243,19 @@ impl CallBridge {
                                 }
                             }
                             let mut guard = active_clone.lock().await;
-                            eprintln!(
-                                "[call] AnswerCall accept={} guard={}",
-                                accept,
-                                guard.as_ref().map(|st| format!(
-                                    "call_id={} connected={} ringing_sent={}",
-                                    st.call_id, st.is_connected, st.ringing_sent
-                                )).unwrap_or_else(|| "None".into())
+                            trace_line(
+                                "ANSWER_CALL",
+                                format!(
+                                    "accept={} guard={}",
+                                    accept,
+                                    guard
+                                        .as_ref()
+                                        .map(|st| format!(
+                                            "call_id={} connected={} ringing_sent={}",
+                                            st.call_id, st.is_connected, st.ringing_sent
+                                        ))
+                                        .unwrap_or_else(|| "None".into())
+                                ),
                             );
                             if let Some(ref mut st) = *guard {
                                 let call_id = st.call_id;
@@ -3360,10 +3479,7 @@ impl CallBridge {
                         if let Some(ref mut st) = *guard {
                             st.is_video = st.is_video || is_on_cam;
                             st.cam_enabled = is_on_cam;
-                            if st.media.is_none()
-                                && is_on_cam
-                                && can_upgrade_call_media(st)
-                            {
+                            if st.media.is_none() && is_on_cam && can_upgrade_call_media(st) {
                                 let rtcp_addr = if st.rtcp_ip.trim().is_empty() {
                                     st.rtp_ip.clone()
                                 } else {
@@ -3433,7 +3549,7 @@ impl CallBridge {
                                         "hostCall": host_val,
                                         "userId": self_uid32 as u64,
                                         "callState": 3,
-                                        "audioState": if is_on_mic { 1 } else { 0 },
+                                        "audioState": group_audio_state_wire_value(is_on_mic),
                                         "videoState": if is_on_cam { 1 } else { 0 },
                                         "params": ""
                                     });
@@ -3444,7 +3560,7 @@ impl CallBridge {
                                         "calleeId": pid,
                                         "callId": cid,
                                         "isOnCam": if is_on_cam { 1 } else { 0 },
-                                        "isOnMic": if is_on_mic { 1 } else { 0 },
+                                        "isOnMic": conf_is_on_mic_wire_value(is_on_mic),
                                         "data": ""
                                     });
                                     let _ = dispatch_send_signal(&s_snap, 12006, &req_12006).await;
@@ -3725,7 +3841,7 @@ impl CallBridge {
                                 }
                             }
                             "answer" | "group_answer" => {
-                                eprintln!("[call] ctrl answer raw: {}", voip_ctrl);
+                                trace_line("CTRL_ANSWER", format!("{voip_ctrl}"));
                                 let status = data
                                     .get("status")
                                     .and_then(|v| {
@@ -3735,14 +3851,20 @@ impl CallBridge {
                                     })
                                     .unwrap_or(0);
                                 let mut guard = active_call.lock().await;
-                                eprintln!(
-                                    "[call] answer evt: ev_call_id={} status={} state={}",
-                                    ev_call_id,
-                                    status,
-                                    guard.as_ref().map(|st| format!(
-                                        "call_id={} connected={} caller={}",
-                                        st.call_id, st.is_connected, st.is_caller
-                                    )).unwrap_or_else(|| "None".into())
+                                trace_line(
+                                    "ANSWER_EVT",
+                                    format!(
+                                        "ev_call_id={} status={} state={}",
+                                        ev_call_id,
+                                        status,
+                                        guard
+                                            .as_ref()
+                                            .map(|st| format!(
+                                                "call_id={} connected={} caller={}",
+                                                st.call_id, st.is_connected, st.is_caller
+                                            ))
+                                            .unwrap_or_else(|| "None".into())
+                                    ),
                                 );
                                 if guard.is_none() {
                                     let self_uin = s_snap
@@ -3911,7 +4033,13 @@ impl CallBridge {
                                     //    or rejected/ended on another device (eff_status != 0).
                                     // Dismiss ringing on this desktop client and clean up active call resources.
                                     let is_group = st_check.is_group;
-                                    eprintln!("[call] dismiss: mobile handled call {}, eff_status={}", ev_call_id, eff_status);
+                                    trace_line(
+                                        "DISMISS",
+                                        format!(
+                                            "mobile handled call {}, eff_status={}",
+                                            ev_call_id, eff_status
+                                        ),
+                                    );
                                     let _taken = guard.take();
                                     dismissed_by_peer.insert(ev_call_id);
                                     let _ = gui_tx.send(GuiEvent::CallStateChanged("free".into()));
@@ -4162,7 +4290,7 @@ impl CallBridge {
                                                         "calleeId": callee_id,
                                                         "callId": call_id,
                                                         "isOnCam": if cam_now { 1 } else { 0 },
-                                                        "isOnMic": 1,
+                                                        "isOnMic": conf_is_on_mic_wire_value(true),
                                                         "data": ""
                                                     });
                                                     let _ = dispatch_send_signal(
@@ -4449,9 +4577,12 @@ impl CallBridge {
                                         _ => None,
                                     })
                                     .unwrap_or_default();
-                                eprintln!(
-                                    "[call] incoming request call_id={} caller={} data={}",
-                                    ev_call_id, caller_id, data
+                                trace_line(
+                                    "INCOMING",
+                                    format!(
+                                        "call_id={} caller={} data={}",
+                                        ev_call_id, caller_id, data
+                                    ),
                                 );
                                 let caller_name = media
                                     .get("Dname")
@@ -4651,7 +4782,8 @@ impl CallBridge {
                                     let gui_tx_timeout = gui_tx.clone();
                                     let ctx_timeout = egui_ctx.clone();
                                     tokio::spawn(async move {
-                                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                                        tokio::time::sleep(std::time::Duration::from_secs(60))
+                                            .await;
                                         let mut g = active_timeout.lock().await;
                                         if let Some(st) = g.as_ref() {
                                             if st.call_id == call_id
@@ -4663,11 +4795,11 @@ impl CallBridge {
                                                 let _ = gui_tx_timeout.send(
                                                     GuiEvent::CallStateChanged("free".into()),
                                                 );
-                                                let _ = gui_tx_timeout.send(
-                                                    GuiEvent::StatusUpdate(
-                                                        "Cuộc gọi đến đã kết thúc (hết chuông)".into(),
-                                                    ),
-                                                );
+                                                let _ =
+                                                    gui_tx_timeout.send(GuiEvent::StatusUpdate(
+                                                        "Cuộc gọi đến đã kết thúc (hết chuông)"
+                                                            .into(),
+                                                    ));
                                                 ctx_timeout.request_repaint();
                                             }
                                         }

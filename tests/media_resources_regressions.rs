@@ -235,3 +235,27 @@ async fn existing_partial_is_not_deleted() {
     assert_eq!(std::fs::read(partial).unwrap(), b"other-job");
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn keeps_every_texture_of_a_batch_when_screen_already_exceeds_budget() {
+    let mut lru = ResourceLru::new(10);
+    // An on-screen photo already fills the whole budget.
+    let mut painted = std::collections::HashSet::from(["tile".to_string()]);
+    lru.insert_until_painted("tile".into(), 10, &mut painted);
+    // The viewer's HD image and a strip thumbnail arrive in the same batch.
+    let evicted_hd = lru.insert_until_painted("hd_photo".into(), 8, &mut painted);
+    let evicted_strip = lru.insert_until_painted("strip".into(), 4, &mut painted);
+    assert!(evicted_hd.is_empty(), "evicted {evicted_hd:?}");
+    assert!(evicted_strip.is_empty(), "evicted {evicted_strip:?}");
+}
+
+#[test]
+fn evicts_textures_not_painted_last_frame_when_over_budget() {
+    let mut lru = ResourceLru::new(10);
+    let mut painted = std::collections::HashSet::new();
+    lru.insert_until_painted("old".into(), 10, &mut painted);
+    // Next frame painted nothing; a new texture may push the old one out.
+    let mut next_frame = std::collections::HashSet::new();
+    let evicted = lru.insert_until_painted("new".into(), 5, &mut next_frame);
+    assert_eq!(evicted, vec!["old".to_string()]);
+}

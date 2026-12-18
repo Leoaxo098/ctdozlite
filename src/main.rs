@@ -2,7 +2,6 @@
 //!
 //! Protocol reimplemented from Zalo PC 26.10.11.
 
-#![allow(dead_code)]
 #![cfg_attr(
     all(target_os = "windows", not(debug_assertions)),
     windows_subsystem = "windows"
@@ -22,6 +21,7 @@ pub const POLL_SECS: u64 = 4;
 fn run_async<F: std::future::Future<Output = Result<()>>>(fut: F) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
+        .thread_stack_size(8 * 1024 * 1024)
         .enable_all()
         .build()?;
     rt.block_on(fut)
@@ -79,12 +79,18 @@ fn main() -> Result<()> {
             }
         });
     }
+    #[cfg(windows)]
+    if data_dir::set_persistent_directory(&args)? {
+        return Ok(());
+    }
     let data_path = data_dir::initialize(&args)?;
     if args.iter().any(|a| a == "--print-data-dir") {
         println!("{}", data_path.display());
         return Ok(());
     }
-    std::panic::set_hook(Box::new(|info| {
+    let crash_log_path = data_path.join("crash.log");
+    let crash_log_for_panic = crash_log_path.clone();
+    std::panic::set_hook(Box::new(move |info| {
         use std::io::Write;
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -96,11 +102,13 @@ fn main() -> Result<()> {
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open("crash.log")
+            .open(&crash_log_for_panic)
         {
             let _ = f.write_all(msg.as_bytes());
         }
     }));
+    #[cfg(target_os = "windows")]
+    install_win32_crash_filter(&crash_log_path);
     let dev_mode = args
         .iter()
         .any(|a| a == "--dev" || a == "-v" || a == "--verbose");
@@ -179,16 +187,7 @@ fn main() -> Result<()> {
         .unwrap_or(10);
     let tg_dry = args.iter().any(|a| a == "--dry-run");
     let tg_media = args.iter().any(|a| a == "--media");
-    let api_port: Option<u16> = args
-        .iter()
-        .position(|a| a == "--api-port")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|v| v.parse::<u16>().ok())
-        .or_else(|| {
-            std::env::var("CTDOZLITE_API_PORT")
-                .ok()
-                .and_then(|v| v.parse::<u16>().ok())
-        });
+    let api_port = data_dir::api_port(&args);
     let cli_proxy: Option<String> = args
         .iter()
         .position(|a| a == "--proxy")
@@ -282,7 +281,6 @@ fn main() -> Result<()> {
         }
     }
 
-    // Attempt to restore persistent session from disk
     let session_restored = if !force_logout {
         if let Ok(_) = s.load_from_file("session.json") {
             if let Some(li) = &s.login {
@@ -306,7 +304,6 @@ fn main() -> Result<()> {
         false
     };
 
-    // `--agent --thread <id>`: per-thread autonomous loop (dry-run unless --agent-send).
     if agent_mode {
         let Some(tid) = thread_arg.clone() else {
             anyhow::bail!("--agent yêu cầu --thread <id>");
@@ -315,18 +312,16 @@ fn main() -> Result<()> {
         return run_async(agent::run_agent_loop(s, db, tid, agent_poll, agent_send));
     }
 
-    // `--tg-bridge --tg-map "<tg_chat>[/topic]:<zalo_tid>[,...]" [--tg-owner ID] [--dry-run]`.
     if tg_bridge {
         let map = tg_bridge::parse_topic_map(&tg_map);
         if map.is_empty() {
             anyhow::bail!("--tg-bridge yêu cầu --tg-map \"<tg_chat>[/topic]:<zalo_tid>[,...]\"");
         }
         let db = store::db_path_for_account(s.login.as_ref().map(|l| l.uin.as_str()).unwrap_or(""));
-        let data_dir = data_dir::initialize(&args)?;
         return run_async(tg_bridge::run_bridge_loop_full(
             s,
             db,
-            data_dir,
+            data_path,
             tg_quota_gb * 1024 * 1024 * 1024,
             map,
             tg_owner,
@@ -334,8 +329,6 @@ fn main() -> Result<()> {
             tg_media,
         ));
     }
-    // If `--mcp` is requested, run the Model Context Protocol JSON-RPC 2.0 server over stdio (#35).
-    // `--thread <id>` locks thread-scoped tools to one thread (per-thread agent session).
     let cli_uin = s
         .login
         .as_ref()
@@ -352,8 +345,6 @@ fn main() -> Result<()> {
     let launch_gui = force_gui
         || (!force_tui && !force_qr && !args.iter().any(|a| a.starts_with("--phone")));
 
-    // If `--api-port <PORT>` is set without `--gui`/`--tui`, run headless REST + MCP server if `--api-only` is passed;
-    // otherwise spawn the REST server inside the worker (GUI) or TUI async runtime (#35).
     if let Some(port) = api_port {
         account_manager::set_active_uin(&cli_uin);
         if args.iter().any(|a| a == "--api-only") {
@@ -366,9 +357,6 @@ fn main() -> Result<()> {
         }
     }
 
-    // If `--gui` is specified (or default when not `--tui` / `--qr` / `--phone`):
-    // Open the native GUI window IMMEDIATELY without blocking on network requests!
-    // Background worker in `gui.rs` handles `get_server_info`, `get_friends`, and `poll_new_messages`.
     if launch_gui {
         println!("🚀 Đang khởi chạy giao diện đồ họa ctdozlite (egui)…");
         #[cfg(target_os = "windows")]
@@ -400,14 +388,6 @@ fn main() -> Result<()> {
         if !startup_uin.is_empty() {
             let _ = account_manager::save_current_account_snapshot(startup_uin);
         }
-        let mut initial_threads = chat::load_threads_cache_for(startup_uin);
-        // Hydrate từ đúng account DB (read-point/vanish/note lưu theo acc, #119).
-        let startup_db = store::db_path_for_account(startup_uin);
-        store::load_history_into_threads(
-            &startup_db,
-            &mut initial_threads,
-            store::MessageStore::PRELOAD_MSGS,
-        );
 
         let app_session = s;
         // Borrowed, not moved: the guard (and its lock) must outlive the creator closure.
@@ -424,25 +404,39 @@ fn main() -> Result<()> {
                     cc,
                     app_session,
                     dev_mode,
-                    initial_threads,
+                    Vec::new(),
                 )))
             }),
         )
-        .map_err(|e| anyhow::anyhow!("Không thể khởi chạy GUI: {e}"));
-        if let Err(ref e) = res {
-            use std::io::Write;
-            let ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open("crash.log")
+        .map_err(|e| {
+            let raw = e.to_string();
+            let formatted = zalo_rust::startup_diagnostics::format_gui_startup_error(&raw);
             {
-                let _ = writeln!(f, "[{ts}] EFRAME_EXIT_ERR: {e}");
+                use std::io::Write;
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&crash_log_path)
+                {
+                    if zalo_rust::startup_diagnostics::is_opengl_startup_error(&raw) {
+                        let _ = writeln!(
+                            f,
+                            "[{ts}] EFRAME_EXIT_ERR: {raw} | HINT: OpenGL 2.0+ required; update GPU driver, place x64 Mesa3D opengl32.dll next to ctdozlite.exe, or run ctdozlite --tui"
+                        );
+                    } else {
+                        let _ = writeln!(f, "[{ts}] EFRAME_EXIT_ERR: {raw}");
+                    }
+                }
             }
-        }
+            eprintln!("{formatted}");
+            #[cfg(target_os = "windows")]
+            show_win32_error_box("ctdozlite — Lỗi khởi chạy GUI", &formatted);
+            anyhow::anyhow!("{formatted}")
+        });
         if res.is_ok() {
             std::process::exit(0);
         }
@@ -458,7 +452,6 @@ fn main() -> Result<()> {
             let _ = api_mcp::run_local_http_server(shared, port, api_db).await;
         });
     }
-    // 1. Initial server info check for TUI mode (skipped offline).
     if !offline_mode {
         if let Ok(resp) = login::get_server_info(&s).await {
         if let Some(d) = resp.get("data") {
@@ -473,7 +466,6 @@ fn main() -> Result<()> {
         }
     }
 
-    // Otherwise, run in TUI mode:
     println!("🖥️ Khởi chạy chế độ dòng lệnh TUI…");
 
     // Validate the stored session, but never destroy it for anything but a server
@@ -512,7 +504,6 @@ fn main() -> Result<()> {
         }
     }
 
-    // Login via QR or credentials if not already restored
     let mut logged_in_now = false;
     if offline_mode && !session_restored {
         println!("📴 Chế độ offline: chạy với dữ liệu cục bộ, không kết nối máy chủ.");
@@ -564,7 +555,6 @@ fn main() -> Result<()> {
         server_ok = true;
     }
 
-    // Fetch initial threads and hydrate with local SQLite history
     let mut initial_threads = chat::load_threads_cache();
     let tui_uin = s.login.as_ref().map(|l| l.uin.as_str()).unwrap_or("");
     let tui_db = store::db_path_for_account(tui_uin);
@@ -639,5 +629,150 @@ impl LaunchFlags {
             return false;
         }
         self.gui || !(self.tui || self.qr || self.phone)
+    }
+}
+
+/// Displays a native modal error dialog on Windows when the GUI fails to start.
+#[cfg(target_os = "windows")]
+fn show_win32_error_box(title: &str, message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+
+    fn to_wide_nul(s: &str) -> Vec<u16> {
+        s.encode_utf16()
+            .map(|u| if u == 0 { b' ' as u16 } else { u })
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    let wide_title = to_wide_nul(title);
+    let wide_msg = to_wide_nul(message);
+    // SAFETY: Both UTF-16 buffers are NUL-terminated and live for the duration of MessageBoxW.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            wide_msg.as_ptr(),
+            wide_title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
+static WIN32_CRASH_LOG_PATH_UTF16: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct Win32ExceptionRecord {
+    exception_code: u32,
+    exception_flags: u32,
+    exception_record: *const std::ffi::c_void,
+    exception_address: *const std::ffi::c_void,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct Win32ExceptionPointers {
+    exception_record: *const Win32ExceptionRecord,
+    context_record: *const std::ffi::c_void,
+}
+
+#[cfg(target_os = "windows")]
+fn encode_utf16_nul(path: &std::path::Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+#[cfg(target_os = "windows")]
+fn push_ascii(buf: &mut [u8], pos: &mut usize, bytes: &[u8]) {
+    let end = pos.saturating_add(bytes.len()).min(buf.len());
+    let n = end.saturating_sub(*pos);
+    buf[*pos..end].copy_from_slice(&bytes[..n]);
+    *pos = end;
+}
+
+#[cfg(target_os = "windows")]
+fn push_hex_u64(buf: &mut [u8], pos: &mut usize, value: u64, digits: usize) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let count = digits.min(16);
+    for idx in (0..count).rev() {
+        let nibble = ((value >> (idx * 4)) & 0xF) as usize;
+        if *pos < buf.len() {
+            buf[*pos] = HEX[nibble];
+            *pos += 1;
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+extern "system" fn win32_unhandled_exception_filter(info: *const Win32ExceptionPointers) -> i32 {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, WriteFile, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_ALWAYS,
+    };
+
+    let (code, addr) = if !info.is_null() {
+        // SAFETY: Windows SEH passes valid pointers when non-null; zero-allocation read only.
+        let rec = unsafe { (*info).exception_record };
+        if !rec.is_null() {
+            // SAFETY: ExceptionRecord header matches Win32 EXCEPTION_RECORD prefix layout.
+            unsafe { ((*rec).exception_code, (*rec).exception_address as usize) }
+        } else {
+            (0, 0)
+        }
+    } else {
+        (0, 0)
+    };
+
+    let mut msg = [0u8; 192];
+    let mut len = 0usize;
+    push_ascii(&mut msg, &mut len, b"WIN32_EXCEPTION: code=0x");
+    push_hex_u64(&mut msg, &mut len, u64::from(code), 8);
+    let label = zalo_rust::startup_diagnostics::describe_win32_exception_code(code);
+    push_ascii(&mut msg, &mut len, b" (");
+    push_ascii(&mut msg, &mut len, label.as_bytes());
+    push_ascii(&mut msg, &mut len, b") addr=0x");
+    push_hex_u64(&mut msg, &mut len, addr as u64, 16);
+    push_ascii(&mut msg, &mut len, b"\r\n");
+
+    if let Some(wide_path) = WIN32_CRASH_LOG_PATH_UTF16.get() {
+        if let Ok(len_u32) = u32::try_from(len) {
+            // SAFETY: `wide_path` is NUL-terminated for process lifetime and `msg[..len]` is stack-local.
+            unsafe {
+                let handle = CreateFileW(
+                    wide_path.as_ptr(),
+                    FILE_APPEND_DATA,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    std::ptr::null(),
+                    OPEN_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL,
+                    std::ptr::null_mut(),
+                );
+                if handle != INVALID_HANDLE_VALUE {
+                    let mut written = 0u32;
+                    let _ = WriteFile(handle, msg.as_ptr(), len_u32, &mut written, std::ptr::null_mut());
+                    let _ = CloseHandle(handle);
+                }
+            }
+        }
+    }
+    0
+}
+
+#[cfg(target_os = "windows")]
+fn install_win32_crash_filter(crash_log_path: &std::path::Path) {
+    type ExceptionFilter = Option<extern "system" fn(*const Win32ExceptionPointers) -> i32>;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetUnhandledExceptionFilter(lp_top_level_exception_filter: ExceptionFilter) -> ExceptionFilter;
+    }
+
+    let _ = WIN32_CRASH_LOG_PATH_UTF16.set(encode_utf16_nul(crash_log_path));
+    // SAFETY: `win32_unhandled_exception_filter` has valid ABI and uses no heap allocations.
+    unsafe {
+        let _ = SetUnhandledExceptionFilter(Some(win32_unhandled_exception_filter));
     }
 }

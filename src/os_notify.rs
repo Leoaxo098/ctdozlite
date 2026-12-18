@@ -40,7 +40,6 @@ pub(crate) fn escape_powershell_single(s: &str) -> String {
     s.replace('\'', "''")
 }
 
-#[allow(unused_variables)]
 fn dispatch(title: &str, body: &str, linux_icon: &str, mac_sound: Option<&str>) {
     let title = compact_text(title, 80);
     let body = compact_text(body, 240);
@@ -50,6 +49,7 @@ fn dispatch(title: &str, body: &str, linux_icon: &str, mac_sound: Option<&str>) 
 
     #[cfg(target_os = "macos")]
     {
+        let _ = linux_icon;
         let script = match mac_sound {
             Some(sound) => format!(
                 "display notification \"{}\" with title \"{}\" sound name \"{sound}\"",
@@ -72,8 +72,21 @@ fn dispatch(title: &str, body: &str, linux_icon: &str, mac_sound: Option<&str>) 
 
     #[cfg(target_os = "linux")]
     {
+        let _ = mac_sound;
+        // `-a` brands the toast as ctdozlite. Do not pass `-n`/`--app-icon`:
+        // libnotify before 0.8.8 rejects unknown `-n` and drops the banner.
+        // `-i` is the large notification image: cached avatar when provided,
+        // otherwise the same app icon via [`DEFAULT_CHAT_ICON`].
         let _ = std::process::Command::new("notify-send")
-            .args(["-a", "ctdozlite", "-i", linux_icon, "--", &title, &body])
+            .args([
+                "-a",
+                "ctdozlite",
+                "-i",
+                linux_icon,
+                "--",
+                &title,
+                &body,
+            ])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -82,6 +95,7 @@ fn dispatch(title: &str, body: &str, linux_icon: &str, mac_sound: Option<&str>) 
 
     #[cfg(target_os = "windows")]
     {
+        let _ = (linux_icon, mac_sound);
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         // Pass notification text as data (environment), never as PowerShell code:
@@ -122,10 +136,71 @@ fn dispatch(title: &str, body: &str, linux_icon: &str, mac_sound: Option<&str>) 
     }
 }
 
+/// Fallback Linux icon name when no file path is available (RPM / host install).
+/// Theme / desktop-entry name so the toast matches the app launcher icon.
+pub const DEFAULT_CHAT_ICON: &str = "ctdozlite";
+
+/// AppImage-bundled PNG paths under `$APPDIR` (see CI AppDir layout).
+#[cfg(target_os = "linux")]
+const APPIMAGE_ICON_RELS: &[&str] = &[
+    "usr/share/icons/hicolor/256x256/apps/ctdozlite.png",
+    "ctdozlite.png",
+];
+
+/// Prefer a real file under an AppImage mount; otherwise the theme name.
+///
+/// Bare AppImages do not install `ctdozlite` into the host hicolor theme, so
+/// `notify-send -i ctdozlite` can fail to resolve. The Type-2 runtime sets
+/// `APPDIR` to the mount that already ships these PNGs — use that path when
+/// present. No `/tmp` copy.
+#[cfg(target_os = "linux")]
+pub fn resolve_linux_fallback_icon_in(appdir: Option<&Path>) -> String {
+    if let Some(dir) = appdir {
+        for rel in APPIMAGE_ICON_RELS {
+            let path = dir.join(rel);
+            if path.is_file() {
+                let absolute = path
+                    .canonicalize()
+                    .or_else(|_| std::path::absolute(&path))
+                    .unwrap_or(path);
+                return absolute.to_string_lossy().into_owned();
+            }
+        }
+    }
+    DEFAULT_CHAT_ICON.to_string()
+}
+
+#[cfg(target_os = "linux")]
+fn linux_fallback_icon() -> &'static str {
+    use std::sync::OnceLock;
+    static ICON: OnceLock<String> = OnceLock::new();
+    ICON.get_or_init(|| {
+        let appdir = std::env::var_os("APPDIR").map(std::path::PathBuf::from);
+        resolve_linux_fallback_icon_in(appdir.as_deref())
+    })
+    .as_str()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_fallback_icon() -> &'static str {
+    DEFAULT_CHAT_ICON
+}
+
 /// Post a generic chat OS banner (no bundled sound; sound goes through
 /// [`play_notification_sound`] so the settings toggle stays authoritative).
 pub fn notify(title: &str, body: &str) {
-    dispatch(title, body, "dialog-information", None);
+    notify_with_icon(title, body, None);
+}
+
+/// Like [`notify`], but `icon` may be a local file path (preferred) or a theme
+/// icon name. Empty / missing values fall back to [`linux_fallback_icon`]
+/// (AppImage `$APPDIR` PNG when set, else [`DEFAULT_CHAT_ICON`]).
+pub fn notify_with_icon(title: &str, body: &str, icon: Option<&str>) {
+    let linux_icon = match icon.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(path) => path,
+        None => linux_fallback_icon(),
+    };
+    dispatch(title, body, linux_icon, None);
 }
 
 /// Post the updater banner, preserving its historical `Glass` sound on macOS.
@@ -135,12 +210,15 @@ pub fn notify_update(title: &str, body: &str) {
 
 /// Post one banner per new-message thread (at most 3), plus a summary banner
 /// when more threads have unread mail. No-op on an empty slice.
-pub fn notify_chat_batch(banners: &[(String, String)]) {
+///
+/// Each entry is `(title, body, optional_linux_icon)` where the icon is a
+/// cached avatar path when available.
+pub fn notify_chat_batch(banners: &[(String, String, Option<String>)]) {
     if banners.is_empty() {
         return;
     }
-    for (title, body) in banners.iter().take(3) {
-        notify(title, body);
+    for (title, body, icon) in banners.iter().take(3) {
+        notify_with_icon(title, body, icon.as_deref());
     }
     if banners.len() > 3 {
         notify(

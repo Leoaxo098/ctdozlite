@@ -4,6 +4,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=src/assets/app_icon.ico");
     println!("cargo:rerun-if-changed=src/assets/app_icon.png");
+    println!("cargo:rerun-if-changed=src/assets/app_icon.svg");
 
     #[cfg(target_os = "windows")]
     {
@@ -100,6 +101,11 @@ fn embed_windows_icon() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     println!("cargo:rustc-link-arg-bin=ctdozlite={}", link_path.display());
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
+        println!("cargo:rustc-link-arg-bin=ctdozlite=-Wl,--stack,8388608");
+    } else {
+        println!("cargo:rustc-link-arg-bin=ctdozlite=/STACK:8388608");
+    }
     Ok(())
 }
 
@@ -239,6 +245,11 @@ fn build_windows_manifest(pkg_ver: &str) -> String {
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity type="win32" name="ctdoteam1110.ctdozlite" version="{major}.{minor}.{patch}.0" processorArchitecture="amd64"/>
   <description>ctdozlite Native Desktop Client</description>
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+    </dependentAssembly>
+  </dependency>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>

@@ -9,6 +9,8 @@ Tài liệu tóm tắt các tùy chọn dòng lệnh, thao tác trên giao diệ
 | Tham số | Ý nghĩa | Ví dụ |
 |---|---|---|
 | `--data-dir <PATH>` | Chọn thư mục lưu phiên, cache, log và cơ sở dữ liệu; đường dẫn tương đối tính từ thư mục khởi chạy. | `ctdozlite --data-dir ./local-data --gui` |
+| `--set-data-dir <PATH>` | Windows: kiểm tra và lưu thư mục dữ liệu cho những lần chạy sau. Không chuyển dữ liệu. | `ctdozlite --set-data-dir "D:\ZaloData"` |
+| `--reset-data-dir` | Windows: bỏ đường dẫn đã lưu để thử lại thư mục mặc định. Giữ lựa chọn sao chép đã ghi nhớ. | `ctdozlite --reset-data-dir` |
 | `--profile <TÊN>` | Chạy hồ sơ dữ liệu riêng trong thư mục con `profiles/<tên>`. | `ctdozlite --profile work --gui` |
 | `--print-data-dir` | Chuẩn bị và in thư mục dữ liệu rồi thoát, không mở giao diện hay kết nối mạng. | `ctdozlite --print-data-dir` |
 | `--gui` | Chạy chế độ giao diện đồ họa (mặc định nếu không truyền tham số). | `ctdozlite --gui` |
@@ -25,7 +27,7 @@ Tài liệu tóm tắt các tùy chọn dòng lệnh, thao tác trên giao diệ
 
 ---
 
-Thư mục dữ liệu mặc định (phiên đăng nhập, lịch sử tin nhắn, cache, cài đặt) không phụ thuộc vào thư mục khởi chạy:
+Thư mục dữ liệu mặc định (phiên đăng nhập, lịch sử tin nhắn, cache, cài đặt) tùy theo hệ điều hành:
 
 | Hệ điều hành | Thư mục mặc định |
 | :--- | :--- |
@@ -33,9 +35,13 @@ Thư mục dữ liệu mặc định (phiên đăng nhập, lịch sử tin nh�
 | Linux | `$XDG_DATA_HOME/ctdozlite`, nếu không đặt thì `~/.local/share/ctdozlite` |
 | Windows | Thư mục làm việc hiện tại (như cũ) |
 
-Vì vậy mở app từ menu ứng dụng hay từ terminal ở bất kỳ thư mục nào đều dùng chung một bộ dữ liệu. `--profile <tên>` dùng thư mục con `profiles/<tên>`. `--data-dir` ghi đè mọi lựa chọn trên. Thư mục mặc định trên macOS/Linux và thư mục chỉ định bằng `--data-dir` có quyền `0700` trên Unix. Nếu thư mục không ghi được, chương trình báo lỗi trước khi mở dữ liệu.
+Trên macOS và Linux, mở app từ menu ứng dụng hay từ terminal ở bất kỳ thư mục nào đều dùng chung một bộ dữ liệu. `--profile <tên>` dùng thư mục con `profiles/<tên>`. `--data-dir` ghi đè mọi lựa chọn trên. Thư mục mặc định trên macOS/Linux và thư mục chỉ định bằng `--data-dir` có quyền `0700` trên Unix. Nếu thư mục không ghi được, chương trình báo lỗi trước khi mở dữ liệu.
 
 **Chuyển dữ liệu cũ trên Linux:** trước đây bản Linux lưu dữ liệu vào thư mục làm việc (thường là `~` khi mở từ menu). Lần đầu chạy bản mới, nếu thư mục mặc định còn trống, chương trình tự **sao chép** dữ liệu cũ từ thư mục làm việc hoặc `~` (chọn nơi dùng gần nhất) sang thư mục mới. Chỉ các tệp dữ liệu của app được sao chép (`session*.json`, `zalo_history.db`, `accounts/`, `app_settings.json`, `stickers_cache/`, …); log và tệp khác không bị đụng tới. Bản gốc được giữ nguyên, có thể tự xóa sau khi kiểm tra. Không sao chép khi đã dùng `--data-dir`.
+
+**Thư mục dự phòng trên Windows:** nếu chưa lưu đường dẫn và không thể chuẩn bị thư mục dữ liệu mặc định, app dùng `%LOCALAPPDATA%\Programs\ctdozlite`. Thư mục mặc định là thư mục làm việc (ví dụ thư mục cài đặt trong `Program Files`) hoặc thư mục con `profiles/<tên>` khi dùng `--profile`. Đường dẫn đã lưu được ưu tiên hơn thư mục mặc định. Khi phát hiện dữ liệu cũ, app hỏi bạn muốn sao chép hay bắt đầu mới. Đóng các phiên ctdozlite đang dùng dữ liệu cũ trước khi sao chép. Tùy chọn **Không hỏi lại** ghi nhớ lựa chọn cho lần dùng thư mục dự phòng tiếp theo. App giữ nguyên dữ liệu gốc và dừng nếu không thể sao chép an toàn.
+
+Đường dẫn dự phòng được lưu trong `%LOCALAPPDATA%\ctdozlite\storage.json`. Dùng `--set-data-dir` để đổi đường dẫn lâu dài, `--reset-data-dir` để xóa đường dẫn đã lưu, hoặc `--data-dir` để ghi đè cho một lần chạy. Nếu cần chọn cách xử lý dữ liệu cũ, hãy mở giao diện hoặc dùng TUI tương tác. `--print-data-dir` không mở hộp thoại.
 
 `--version` không chuẩn bị thư mục dữ liệu. Có thể dùng `--data-dir` để chọn lại thư mục đã có dữ liệu.
 
@@ -43,11 +49,11 @@ Vì vậy mở app từ menu ứng dụng hay từ terminal ở bất kỳ thư 
 
 ### 2.1. Đăng nhập
 1. Chạy `./target/release/ctdozlite --gui`.
-2. Mở ứng dụng Zalo trên điện thoại, quét mã QR hiển thị trên màn hình và bấm **Đăng nhập**.
-3. Sau khi xác nhận, phiên làm việc được lưu vào `session.json`. Ở những lần mở tiếp theo, ứng dụng tự nạp lại phiên này mà không cần quét lại mã QR.
+2. Mở ứng dụng Zalo trên điện thoại, quét mã QR hiển thị trên màn hình và bấm **Đăng nhập**. Khi mã QR hết hạn (180s), ứng dụng tự động làm mờ mã để tránh quét nhầm và cho phép tạo mã mới.
+3. Sau khi xác nhận, phiên làm việc được mã hoá và lưu vào `session.json` (bảo vệ bằng `session_vault` từ `v0.1.7`: Windows DPAPI; khóa theo máy/người dùng trên macOS/Linux). Ở những lần mở tiếp theo, ứng dụng tự nạp lại phiên này mà không cần quét lại mã QR.
 
 ### 2.2. Nhắn tin & Gợi ý Sticker tự động
-- **Tìm kiếm và lọc hội thoại:** Sử dụng ô tìm kiếm phía trên danh sách bên trái (hỗ trợ tìm tiếng Việt không dấu) hoặc lọc theo các tab *Tất cả*, *Cá nhân*, *Nhóm*.
+- **Tìm kiếm, hộp thư Ưu tiên / Khác & tắt thông báo 2 chiều:** Sử dụng ô tìm kiếm phía trên danh sách bên trái (hỗ trợ tìm tiếng Việt không dấu), lọc theo tab *Tất cả*, *Ưu tiên*, *Khác* (`#260`), *Cá nhân*, *Nhóm*, và đồng bộ trạng thái tắt thông báo hai chiều với Zalo PC (`#269`).
 - **Gợi ý nhãn dán khi đang gõ:**
   - Khi nhập từ khóa hoặc cụm từ ngắn trong ô chat (`xin chào`, `cảm ơn`, `ok`, `haha`, `buồn`, `khóc`, `nhớ`, `cố lên`, `mệt quá`, `đi chơi`, `trà sữa`...), ứng dụng tự động truy vấn API sticker của Zalo và hiển thị dải gợi ý phía trên khung soạn thảo.
   - Bấm trực tiếp vào sticker để gửi, hoặc dùng phím mũi tên `↑` để chọn lên thanh gợi ý, `←` / `→` để di chuyển, `Enter` để gửi và `Esc` để đóng.
@@ -59,13 +65,13 @@ Vì vậy mở app từ menu ứng dụng hay từ terminal ở bất kỳ thư 
 - **Tương tác trên tin nhắn:**
   - Rê chuột lên bong bóng tin nhắn để dùng nhanh nút **Thả tim (`❤️`)**, **Trả lời**, **Chuyển tiếp** hoặc mở menu mở rộng (`...`).
   - Nhấp chuột phải vào bong bóng tin nhắn để chọn đầy đủ cảm xúc (reaction), trả lời trích dẫn, chuyển tiếp, sao chép nội dung, ghim, đánh dấu sao, thu hồi tin nhắn với mọi người hoặc xóa ở phía cá nhân.
-  - Hỗ trợ dán ảnh trực tiếp từ clipboard (`Ctrl+V` / `Cmd+V`), xem trước tài liệu (PDF/DOCX/XLSX/PPTX/CSV), bình chọn nhóm (Group Polls) và mở trình duyệt ảnh toàn hội thoại (`ImageViewerModal`).
+  - Hỗ trợ dán ảnh trực tiếp từ clipboard (`Ctrl+V` trên Windows/Linux, `Cmd+V` & `NSImage` trên macOS `#273`), xem trước 40+ định dạng tài liệu (PDF/SVG/Office/tệp nén/mã nguồn), lưu tệp đúng thư mục `download_dir` (`#275`), thẻ OA `ZInstant`, bình chọn nhóm (Group Polls) và mở trình duyệt ảnh toàn hội thoại (`ImageViewerModal`).
 
 ### 2.3. Bảo mật PIN 4 số, Đa tài khoản, Khay hệ thống & Bộ nhớ
 - **Khóa ứng dụng (App Lock PIN4):** Bật trong **Cài đặt → Quyền riêng tư** (hoặc modal thiết lập nhanh), hỗ trợ khóa tức thì bằng phím tắt `Ctrl+L` / nút ổ khóa trên thanh tiêu đề, tự động khóa khi không tương tác hoặc ngủ máy, ẩn nội dung thông báo và cách ly cuộc gọi khi đang khóa.
 - **Quản lý bộ nhớ 3 tầng (Storage Manager):** Mở trong **Cài đặt → Lưu trữ** để xem dung lượng dữ liệu gốc, media, cache, dọn dẹp hoặc di chuyển thư mục lưu trữ.
-- **Đa tài khoản (Multi-Account Switcher):** Quản lý và chuyển đổi tức thì giữa các tài khoản đã đăng nhập mà không lẫn DB/cache.
-- **Thu gọn xuống khay hệ thống (Close-to-Tray):** Bật trong Cài đặt trên Windows (`#213`) hoặc Linux X11 (`#166`).
+- **Đa tài khoản (Multi-Account Switcher):** Quản lý và chuyển đổi tức thì giữa các tài khoản đã đăng nhập với cơ sở dữ liệu SQLite v8 khóa theo UIN (`storage_meta`), snapshot JSON summary-only (`accounts/<uin>_threads.json`) và cài đặt ghim/nhãn riêng biệt.
+- **Thu gọn xuống khay hệ thống (Close-to-Tray) & Kênh Beta:** Bật Close-to-Tray trong Cài đặt trên Windows (`#213`) hoặc Linux X11 (`#166`). Trong **Cài đặt → Thông tin**, có thể bật tùy chọn **Nhận bản cập nhật thử nghiệm (Beta / Pre-release)** ngoài kênh ổn định mặc định.
 
 ### 2.4. Gọi thoại và gọi video 1-1
 - Trong cuộc trò chuyện cá nhân, bấm biểu tượng điện thoại hoặc máy quay ở góc phải thanh tiêu đề hội thoại để bắt đầu cuộc gọi.

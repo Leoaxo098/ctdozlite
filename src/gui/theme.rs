@@ -704,44 +704,34 @@ fn paint_single_circle_avatar(
     textures: &HashMap<String, TextureHandle>,
     loading: &mut HashSet<String>,
 ) {
-    if let Some(url) = avatar_url.map(str::trim).filter(|u| {
-        !u.is_empty()
-            && !u.ends_with("/default")
-            && !u.contains("default_avatar")
-            && !u.contains("avatar_default")
-            && (u.starts_with("http://") || u.starts_with("https://"))
-    }) {
-        let file_or_base = crate::chat::avatar_file_key(Some(url))
-            .unwrap_or_else(|| url.split('?').next().unwrap_or(url).to_string());
-        let hash = crate::crypto::md5_hex(&file_or_base);
-        // Issue #131: Use `avt_` key prefix so `worker.rs` decodes the full uncropped square
-        // avatar instead of applying the legacy `ava_` 160x160 center cutout crop (which zoomed
-        // 240x240 / 480x480 Zalo avatars by 1.5x–3x).
-        let key = format!("avt_{hash}");
-        if let Some(tex) = textures.get(&key) {
-            crate::gui::mark_texture_used(&key);
-            paint_circular_image(painter, center, radius, tex);
-            painter.circle_stroke(
-                center,
-                radius,
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 34)),
-            );
-            return;
-        }
-        if loading.insert(key.clone()) {
-            if let Some(tx) = WORKER_TX.get() {
-                let cache_dir = crate::account_manager::media_cache_dir();
-                let legacy_cache = cache_dir.join(format!("ava_{hash}.png"));
-                let new_cache = cache_dir.join(format!("avt_{hash}.png"));
-                let fetch_url = if !new_cache.is_file() && legacy_cache.is_file() {
-                    format!("local://{}", legacy_cache.display())
-                } else {
-                    url.to_string()
-                };
-                let _ = tx.send(WorkerCmd::FetchStickerImage {
-                    key,
-                    url: fetch_url,
-                });
+    if let Some(url) = avatar_url.map(str::trim) {
+        if let Some(key) = crate::gui::avatar_cache_key(url) {
+            if let Some(tex) = textures.get(&key) {
+                crate::gui::mark_texture_used(&key);
+                paint_circular_image(painter, center, radius, tex);
+                painter.circle_stroke(
+                    center,
+                    radius,
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 34)),
+                );
+                return;
+            }
+            if loading.insert(key.clone()) {
+                if let Some(tx) = WORKER_TX.get() {
+                    let hash = key.strip_prefix("avt_").unwrap_or(&key);
+                    let cache_dir = crate::account_manager::media_cache_dir();
+                    let legacy_cache = cache_dir.join(format!("ava_{hash}.png"));
+                    let new_cache = cache_dir.join(format!("avt_{hash}.png"));
+                    let fetch_url = if !new_cache.is_file() && legacy_cache.is_file() {
+                        format!("local://{}", legacy_cache.display())
+                    } else {
+                        url.to_string()
+                    };
+                    let _ = tx.send(WorkerCmd::FetchStickerImage {
+                        key,
+                        url: fetch_url,
+                    });
+                }
             }
         }
     }
@@ -984,6 +974,8 @@ pub mod lucide {
     pub const CHEVRON_LEFT: &str = "\u{e06e}";
     pub const CHEVRON_RIGHT: &str = "\u{e06f}";
     pub const CHEVRON_DOWN: &str = "\u{e06d}";
+    /// Upward chevron glyph used by collapse controls.
+    pub const CHEVRON_UP: &str = "\u{e070}";
     pub const USER: &str = "\u{e19f}";
     pub const NEWSPAPER: &str = "\u{e124}";
     pub const QUOTE: &str = "\u{e239}";
@@ -992,6 +984,13 @@ pub mod lucide {
     pub const TRASH_2: &str = "\u{e18e}";
     pub const INFO: &str = "\u{e0f9}";
     pub const DOWNLOAD: &str = "\u{e0b2}";
+    pub const PRINTER: &str = "\u{e141}";
+    pub const ROTATE_CCW: &str = "\u{e148}";
+    pub const ROTATE_CW: &str = "\u{e149}";
+    pub const FLIP_HORIZONTAL: &str = "\u{e35e}";
+    pub const FLIP_VERTICAL: &str = "\u{e360}";
+    pub const UNDO_2: &str = "\u{e2a1}";
+    pub const FRAME: &str = "\u{e291}";
 }
 
 pub(super) fn draw_lucide_icon(
@@ -1071,7 +1070,37 @@ pub(super) fn draw_icon_settings(painter: &egui::Painter, center: Pos2, size: f3
     draw_lucide_icon(painter, center, lucide::SETTINGS, size, color);
 }
 pub(super) fn draw_icon_feed(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
-    draw_lucide_icon(painter, center, lucide::NEWSPAPER, size, color);
+    let w = (size * 0.78).max(10.0);
+    let h = (size * 0.82).max(10.0);
+    let sw = (size * 0.085).clamp(1.3, 1.8);
+    let card = Rect::from_center_size(center, Vec2::new(w, h));
+    painter.rect_stroke(card, Rounding::same(3.0), Stroke::new(sw, color));
+    let pad_x = w * 0.20;
+    let left = card.left() + pad_x;
+    let right = card.right() - pad_x;
+    let y1 = card.top() + h * 0.30;
+    let y2 = card.top() + h * 0.52;
+    let y3 = card.top() + h * 0.74;
+    painter.line_segment([Pos2::new(left, y1), Pos2::new(right, y1)], Stroke::new(sw, color));
+    painter.line_segment([Pos2::new(left, y2), Pos2::new(right, y2)], Stroke::new(sw, color));
+    painter.line_segment(
+        [Pos2::new(left, y3), Pos2::new(left + (right - left) * 0.62, y3)],
+        Stroke::new(sw, color),
+    );
+}
+
+pub(super) fn draw_icon_hourglass(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let hw = (size * 0.32).max(4.0);
+    let hh = (size * 0.42).max(5.5);
+    let sw = (size * 0.095).clamp(1.3, 1.8);
+    let top_l = Pos2::new(center.x - hw, center.y - hh);
+    let top_r = Pos2::new(center.x + hw, center.y - hh);
+    let bot_l = Pos2::new(center.x - hw, center.y + hh);
+    let bot_r = Pos2::new(center.x + hw, center.y + hh);
+    painter.line_segment([top_l, top_r], Stroke::new(sw, color));
+    painter.line_segment([bot_l, bot_r], Stroke::new(sw, color));
+    painter.line_segment([top_l, bot_r], Stroke::new(sw, color));
+    painter.line_segment([top_r, bot_l], Stroke::new(sw, color));
 }
 
 pub(super) fn draw_icon_drawer(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
@@ -1210,16 +1239,39 @@ pub fn emoji_to_tex_key(emoji: &str) -> &'static str {
     }
 }
 
-pub(super) const APP_ICON_PNG: &[u8] = include_bytes!("../assets/app_icon.png");
+pub(super) const APP_ICON_SVG: &[u8] = include_bytes!("../assets/app_icon.svg");
 
-/// Decode the embedded 256x256 RGBA application icon for the OS window/taskbar (`ViewportBuilder::with_icon`).
+/// Rasterize the embedded SVG application logo into a straight (unpremultiplied) RGBA buffer
+/// of `size x size` pixels with transparent corners preserved.
+pub(super) fn render_app_logo_rgba(size: u32) -> Option<Vec<u8>> {
+    if size == 0 {
+        return None;
+    }
+    let opt = resvg::usvg::Options::default();
+    let resolvers = resvg::usvg::Resolvers::default();
+    let tree = resvg::usvg::Tree::from_data(APP_ICON_SVG, &opt, &resolvers).ok()?;
+    let src = tree.size();
+    let sx = size as f32 / src.width().max(1.0);
+    let sy = size as f32 / src.height().max(1.0);
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(size, size)?;
+    let transform = resvg::tiny_skia::Transform::from_scale(sx, sy);
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    let mut rgba = Vec::with_capacity((size as usize) * (size as usize) * 4);
+    for px in pixmap.pixels() {
+        let c = px.demultiply();
+        rgba.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
+    }
+    Some(rgba)
+}
+
+/// Rasterize the embedded SVG application icon to a 256x256 RGBA bitmap for the OS window/taskbar (`ViewportBuilder::with_icon`).
 pub fn load_app_icon() -> Option<egui::IconData> {
-    let img = image::load_from_memory(APP_ICON_PNG).ok()?.into_rgba8();
-    let (width, height) = img.dimensions();
+    let size: u32 = 256;
+    let rgba = render_app_logo_rgba(size)?;
     Some(egui::IconData {
-        rgba: img.into_raw(),
-        width,
-        height,
+        rgba,
+        width: size,
+        height: size,
     })
 }
 
@@ -1229,15 +1281,8 @@ pub fn load_app_icon_with_badge(unread_count: usize) -> Option<egui::IconData> {
     if unread_count == 0 {
         return load_app_icon();
     }
-    let base = image::load_from_memory(APP_ICON_PNG).ok()?;
     let size: u32 = 64;
-    let mut rgba = image::imageops::resize(
-        &base.to_rgba8(),
-        size,
-        size,
-        image::imageops::FilterType::Lanczos3,
-    )
-    .into_raw();
+    let mut rgba = render_app_logo_rgba(size)?;
 
     let label = if unread_count > 99 {
         "99+".to_string()
@@ -1375,10 +1420,10 @@ pub fn load_app_icon_with_badge(unread_count: usize) -> Option<egui::IconData> {
 }
 
 pub(super) fn load_app_logo_texture(ctx: &egui::Context) -> Option<TextureHandle> {
-    let img = image::load_from_memory(APP_ICON_PNG).ok()?.into_rgba8();
-    let (w, h) = img.dimensions();
+    let size: u32 = 256;
+    let rgba = render_app_logo_rgba(size)?;
     let color_img =
-        egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
+        egui::ColorImage::from_rgba_unmultiplied([size as usize, size as usize], &rgba);
     Some(ctx.load_texture("zalo_app_logo", color_img, TextureOptions::LINEAR))
 }
 
@@ -1418,7 +1463,7 @@ pub(super) fn render_toggle_switch(
     value: &mut bool,
     pal: &ThemePalette,
 ) -> egui::Response {
-    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(38.0, 20.0), Sense::click());
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(36.0, 20.0), Sense::click());
     if resp.clicked() {
         *value = !*value;
         resp.mark_changed();
@@ -1426,15 +1471,19 @@ pub(super) fn render_toggle_switch(
     resp = resp.on_hover_cursor(CursorIcon::PointingHand);
 
     let bg = if *value {
-        pal.primary
-    } else if pal.is_dark {
-        Color32::from_rgb(58, 63, 75)
+        if resp.hovered() {
+            pal.primary_hover
+        } else {
+            pal.primary
+        }
+    } else if resp.hovered() {
+        pal.text_muted.gamma_multiply(0.65)
     } else {
-        Color32::from_rgb(203, 213, 225)
+        pal.border
     };
     ui.painter().rect_filled(rect, Rounding::same(10.0), bg);
 
-    let knob_radius = 7.5_f32;
+    let knob_radius = 7.0_f32;
     let knob_x = if *value {
         rect.right() - 10.0
     } else {
@@ -1478,11 +1527,6 @@ pub(super) fn setup_custom_fonts_with_choice(ctx: &egui::Context, font_choice: &
     }
     let with_cjk = CJK_LOADED.load(std::sync::atomic::Ordering::Relaxed);
     build_fonts(ctx, font_choice, with_cjk);
-}
-
-#[allow(dead_code)]
-pub(super) fn setup_custom_fonts(ctx: &egui::Context) {
-    setup_custom_fonts_with_choice(ctx, "default");
 }
 
 pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool) {
@@ -1833,4 +1877,46 @@ pub(super) fn context_menu_divider(ui: &mut egui::Ui, pal: &ThemePalette) {
         [Pos2::new(rect.left() + 6.0, y), Pos2::new(rect.right() - 6.0, y)],
         Stroke::new(1.0_f32, pal.border),
     );
+}
+
+/// Full-width clickable row with text selection disabled so child labels never steal hover/clicks with an I-beam cursor.
+pub fn clickable_row_with_bg(
+    ui: &mut egui::Ui,
+    hover_fill: Color32,
+    min_height: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
+    let resp = ui
+        .scope(|ui| {
+            ui.style_mut().interaction.selectable_labels = false;
+            ui.horizontal(|ui| {
+                ui.set_min_width(ui.available_width());
+                ui.set_min_height(min_height);
+                add_contents(ui);
+            })
+            .response
+        })
+        .inner
+        .interact(Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter().set(
+            bg_idx,
+            egui::Shape::rect_filled(
+                resp.rect.expand2(Vec2::new(6.0, 2.0)),
+                Rounding::same(6.0),
+                hover_fill,
+            ),
+        );
+    }
+    resp
+}
+
+pub(super) fn clickable_full_row(
+    ui: &mut egui::Ui,
+    pal: &ThemePalette,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    clickable_row_with_bg(ui, pal.bg_hover, 26.0, add_contents)
 }

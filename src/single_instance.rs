@@ -366,15 +366,21 @@ pub fn show_window(ctx: &eframe::egui::Context) {
     #[cfg(windows)]
     {
         SHOW_REQUESTED.store(true, Ordering::Release);
+        ctx.request_repaint();
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        // No Plasma tray token on second-instance nudge — arm Attention fallback.
+        crate::window_activate::request_show_window(ctx, true);
+    }
+    #[cfg(all(not(windows), not(target_os = "linux")))]
     {
         use eframe::egui::ViewportCommand;
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
+        ctx.request_repaint();
     }
-    ctx.request_repaint();
 }
 
 #[cfg(all(test, unix))]

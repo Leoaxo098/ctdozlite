@@ -240,3 +240,318 @@ fn effective_oa_card_upgrades_bare_cached_message_and_persists_in_store() {
     );
     let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
 }
+
+#[test]
+fn merge_thread_into_upgrades_missing_and_bare_oa_card() {
+    use zalo_rust::chat::{merge_thread_into, OaCardButton, Thread};
+
+    let rich_card = OaRichCard {
+        card_type: "webcontent".to_string(),
+        banner_thumb: Some("https://fixture.zadn.vn/cover#439611280".to_string()),
+        title: Some("📢 Cập nhật dữ liệu định kỳ".to_string()),
+        description: Some("Chi tiết bản cập nhật.".to_string()),
+        url: Some("https://example.invalid/oa/post".to_string()),
+        buttons: vec![OaCardButton {
+            label: "Xem thêm".to_string(),
+            url: Some("https://example.invalid/oa/post".to_string()),
+            action: None,
+        }],
+        zinstant_html_url: Some("https://fixture.zadn.vn/static/item?data=html".to_string()),
+        ..Default::default()
+    };
+    let bare_card = OaRichCard {
+        card_type: "webcontent".to_string(),
+        description: Some("📢 Cập nhật 2".to_string()),
+        ..Default::default()
+    };
+
+    let mut target = Thread {
+        id: "oa_thread_1".to_string(),
+        name: "Official Account Demo".to_string(),
+        messages: vec![
+            ChatMessage {
+                id: "oa_msg_1".to_string(),
+                sender: "Official Account Demo".to_string(),
+                text: "📢 Cập nhật dữ liệu định kỳ".to_string(),
+                ts: 1_794_975_144_719,
+                kind: MessageKind::Text,
+                oa_card: None,
+                ..Default::default()
+            },
+            ChatMessage {
+                id: "oa_msg_2".to_string(),
+                sender: "Official Account Demo".to_string(),
+                text: "📢 Cập nhật 2".to_string(),
+                ts: 1_794_975_150_000,
+                kind: MessageKind::WebContent,
+                oa_card: Some(bare_card.clone()),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let mut rich_card_2 = rich_card.clone();
+    rich_card_2.title = Some("📢 Cập nhật 2".to_string());
+    let incoming = Thread {
+        id: "oa_thread_1".to_string(),
+        name: "Official Account Demo".to_string(),
+        messages: vec![
+            ChatMessage {
+                id: "oa_msg_1".to_string(),
+                sender: "Official Account Demo".to_string(),
+                text: "📢 Cập nhật dữ liệu định kỳ".to_string(),
+                ts: 1_794_975_144_719,
+                kind: MessageKind::WebContent,
+                oa_card: Some(rich_card.clone()),
+                ..Default::default()
+            },
+            ChatMessage {
+                id: "oa_msg_2".to_string(),
+                sender: "Official Account Demo".to_string(),
+                text: "📢 Cập nhật 2".to_string(),
+                ts: 1_794_975_150_000,
+                kind: MessageKind::WebContent,
+                oa_card: Some(rich_card_2.clone()),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    merge_thread_into(&mut target, incoming, false);
+    assert_eq!(target.messages[0].kind, MessageKind::WebContent);
+    assert_eq!(target.messages[0].oa_card.as_ref(), Some(&rich_card));
+    assert_eq!(target.messages[1].oa_card.as_ref(), Some(&rich_card_2));
+
+    let downgrade = Thread {
+        id: "oa_thread_1".to_string(),
+        name: "Official Account Demo".to_string(),
+        messages: vec![ChatMessage {
+            id: "oa_msg_2".to_string(),
+            sender: "Official Account Demo".to_string(),
+            text: "📢 Cập nhật 2".to_string(),
+            ts: 1_794_975_150_000,
+            kind: MessageKind::WebContent,
+            oa_card: Some(bare_card),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    merge_thread_into(&mut target, downgrade, false);
+    assert_eq!(target.messages[1].oa_card.as_ref(), Some(&rich_card_2));
+}
+
+#[test]
+fn merge_thread_into_preserves_banner_only_link_thumb_without_link_url() {
+    use zalo_rust::chat::{merge_thread_into, Thread};
+
+    let mut target = Thread {
+        id: "oa_thread_banner".to_string(),
+        name: "Hệ thống".to_string(),
+        messages: vec![ChatMessage {
+            id: "banner_msg_1".to_string(),
+            sender: "Hệ thống".to_string(),
+            text: "Thông báo đăng nhập".to_string(),
+            ts: 1_794_000_000_000,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let incoming = Thread {
+        id: "oa_thread_banner".to_string(),
+        name: "Hệ thống".to_string(),
+        messages: vec![ChatMessage {
+            id: "banner_msg_1".to_string(),
+            sender: "Hệ thống".to_string(),
+            text: "Thông báo đăng nhập".to_string(),
+            ts: 1_794_000_000_000,
+            link_url: None,
+            link_thumb: Some("https://example.invalid/banner.png".to_string()),
+            link_title: Some("Thông báo đăng nhập".to_string()),
+            link_desc: Some("Chi tiết thiết bị".to_string()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    merge_thread_into(&mut target, incoming, false);
+    let m = &target.messages[0];
+    assert_eq!(
+        m.link_thumb.as_deref(),
+        Some("https://example.invalid/banner.png")
+    );
+    let synthesized = m.effective_oa_card().unwrap();
+    assert_eq!(synthesized.card_type, "banner");
+    assert_eq!(
+        synthesized.banner_thumb.as_deref(),
+        Some("https://example.invalid/banner.png")
+    );
+    assert_eq!(synthesized.description.as_deref(), Some("Chi tiết thiết bị"));
+}
+
+#[test]
+fn sqlite_upsert_does_not_clobber_richer_oa_card_and_updates_zinstant_siblings() {
+    use zalo_rust::chat::OaCardButton;
+    use zalo_rust::store::StoredThread;
+
+    let mut store = MessageStore::open(":memory:").unwrap();
+    let tid = "oa_sqlite_thread".to_string();
+    store
+        .upsert_thread(&StoredThread {
+            thread_id: tid.clone(),
+            name: "OA Test".to_string(),
+            is_group: false,
+            last_ts: 1_795_000_000_000,
+            vanish_duration_sec: 0,
+            vanish_started_at_sec: 0,
+            last_read_msg_id: String::new(),
+        })
+        .unwrap();
+
+    let zurl = "https://fixture.zadn.vn/static/shared-item?data=html".to_string();
+    let rich = OaRichCard {
+        card_type: "webcontent".to_string(),
+        banner_thumb: Some("https://fixture.zadn.vn/banner.webp".to_string()),
+        title: Some("Tiêu đề đầy đủ".to_string()),
+        description: Some("Nội dung chi tiết".to_string()),
+        url: Some("https://example.invalid/article".to_string()),
+        buttons: vec![OaCardButton {
+            label: "Mở bài viết".to_string(),
+            url: Some("https://example.invalid/article".to_string()),
+            action: None,
+        }],
+        zinstant_html_url: Some(zurl.clone()),
+        ..Default::default()
+    };
+    store
+        .upsert_message(&StoredMessage {
+            msg_id: "srv_1".to_string(),
+            thread_id: tid.clone(),
+            sender_id: "oa".to_string(),
+            sender_name: "OA Test".to_string(),
+            text: "Tiêu đề đầy đủ".to_string(),
+            msg_type: "chat.webcontent".to_string(),
+            ts: 1_795_000_000_000,
+            is_outgoing: false,
+            raw_json: json!({ "oa_card": rich }).to_string(),
+        })
+        .unwrap();
+
+    let bare = OaRichCard {
+        card_type: "webcontent".to_string(),
+        description: Some("Bare".to_string()),
+        zinstant_html_url: Some(zurl.clone()),
+        ..Default::default()
+    };
+    store
+        .upsert_message(&StoredMessage {
+            msg_id: "srv_1".to_string(),
+            thread_id: tid.clone(),
+            sender_id: "oa".to_string(),
+            sender_name: "OA Test".to_string(),
+            text: "Bare".to_string(),
+            msg_type: "chat.webcontent".to_string(),
+            ts: 1_795_000_000_000,
+            is_outgoing: false,
+            raw_json: json!({ "oa_card": bare }).to_string(),
+        })
+        .unwrap();
+
+    let mut threads = Vec::new();
+    store.hydrate_threads(&mut threads, 20).unwrap();
+    let hydrated_card = threads[0].messages[0].oa_card.as_ref().unwrap();
+    assert_eq!(hydrated_card.banner_thumb.as_deref(), Some("https://fixture.zadn.vn/banner.webp"));
+    assert_eq!(hydrated_card.buttons.len(), 1);
+
+    let shared_zurl = "https://fixture.zadn.vn/static/sibling?data=html".to_string();
+    let bare_sib = OaRichCard {
+        card_type: "webcontent".to_string(),
+        description: Some("Sibling".to_string()),
+        zinstant_html_url: Some(shared_zurl.clone()),
+        ..Default::default()
+    };
+    for (mid, ts) in [
+        ("sib_a", 1_795_100_000_000_i64),
+        ("sib_b", 1_795_200_000_000_i64),
+    ] {
+        store
+            .upsert_message(&StoredMessage {
+                msg_id: mid.to_string(),
+                thread_id: tid.clone(),
+                sender_id: "oa".to_string(),
+                sender_name: "OA Test".to_string(),
+                text: "Sibling".to_string(),
+                msg_type: "chat.webcontent".to_string(),
+                ts,
+                is_outgoing: false,
+                raw_json: json!({ "oa_card": bare_sib }).to_string(),
+            })
+            .unwrap();
+    }
+
+    let mut enriched_sib = bare_sib;
+    enriched_sib.banner_thumb = Some("https://fixture.zadn.vn/sib-banner.jpg".to_string());
+    enriched_sib.title = Some("Sibling đầy đủ".to_string());
+    assert!(store.update_message_oa_card("sib_a", &enriched_sib).unwrap());
+
+    let mut rehydrated = Vec::new();
+    store.hydrate_threads(&mut rehydrated, 20).unwrap();
+    for mid in ["sib_a", "sib_b"] {
+        let msg = rehydrated[0]
+            .messages
+            .iter()
+            .find(|m| m.id == mid)
+            .unwrap();
+        assert_eq!(
+            msg.oa_card.as_ref().and_then(|c| c.banner_thumb.as_deref()),
+            Some("https://fixture.zadn.vn/sib-banner.jpg")
+        );
+    }
+}
+
+#[test]
+fn oa_card_headline_and_copy_helpers_handle_bare_webcontent_and_crlf() {
+    use zalo_rust::gui::{
+        classify_oa_banner_state, normalize_oa_card_copy, oa_card_has_banner,
+        resolve_oa_card_header, OaBannerState,
+    };
+
+    assert_eq!(
+        normalize_oa_card_copy("  Dòng 1\r\n\r\n\r\n  Dòng 2 \r Dòng 3  "),
+        "Dòng 1\n\nDòng 2\nDòng 3"
+    );
+
+    let card = OaRichCard {
+        card_type: "webcontent".to_string(),
+        banner_thumb: Some("https://example.invalid/abc#439611280".to_string()),
+        title: Some("📢 Bản tin OA".to_string()),
+        description: Some("Đoạn 1\r\n\r\nĐoạn 2".to_string()),
+        url: Some("https://example.invalid/d?id=1".to_string()),
+        ..Default::default()
+    };
+    assert!(oa_card_has_banner(&card));
+    let (banner, title, desc, skip_first) = resolve_oa_card_header(&card);
+    assert_eq!(banner, Some("https://example.invalid/abc#439611280"));
+    assert_eq!(title, Some("📢 Bản tin OA"));
+    assert_eq!(desc, Some("Đoạn 1\r\n\r\nĐoạn 2"));
+    assert!(!skip_first);
+
+    assert_eq!(
+        classify_oa_banner_state(true, true, true),
+        OaBannerState::Loaded
+    );
+    assert_eq!(
+        classify_oa_banner_state(false, false, false),
+        OaBannerState::Loading
+    );
+    assert_eq!(
+        classify_oa_banner_state(false, true, false),
+        OaBannerState::Retrying
+    );
+    assert_eq!(
+        classify_oa_banner_state(false, true, true),
+        OaBannerState::Failed
+    );
+}

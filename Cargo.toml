@@ -1,6 +1,6 @@
 [package]
 name = "ctdozlite"
-version = "0.1.5"
+version = "0.1.9-beta.3"
 edition = "2021"
 authors = ["TIPC1110 <tienichpc1110@gmail.com>", "Đỗ Thành (thanhdo1110) <https://github.com/thanhdo1110>"]
 description = "Lightweight, high-performance native Zalo PC client written in Rust (zero Node.js, zero Electron)"
@@ -26,6 +26,11 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net",
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 aes-gcm = "0.10"
+chacha20 = "0.9"
+chacha20poly1305 = "0.10"
+curve25519-dalek = { version = "4", default-features = false, features = ["alloc", "zeroize"] }
+hkdf = "0.12"
+subtle = "2.6"
 flate2 = "1"
 generic-array = "0.14"
 anyhow = "1"
@@ -34,7 +39,7 @@ eframe = { version = "0.29", default-features = false, features = ["default_font
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tga", "qoi", "pnm"] }
 ratatui = "0.29"
 crossterm = "0.28"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.32", features = ["bundled", "blob"] }
 cpal = "0.15"
 opus = "0.3"
 rusty_mp3 = "1"
@@ -42,7 +47,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 rsa = "0.9.10"
 lzma-rs = "0.3.0"
 zstd = "0.14.3"
-wasmtime = { version = "50.0.1", default-features = false, features = ["runtime", "cranelift", "std", "anyhow"] }
+wasmtime = { version = "50.0.1", optional = true, default-features = false, features = ["runtime", "cranelift", "std", "anyhow"] }
 getrandom = { version = "0.3", features = ["std"] }
 zip = "9.4.2"
 quick-xml = "0.42.0"
@@ -50,10 +55,26 @@ pdf-extract = "0.12.1"
 calamine = "0.38.0"
 cfb = "0.16.0"
 rhai = "1"
+tar = "0.4"
+zeroize = "1"
+jxl-oxide = { version = "0.12.6", default-features = false }
+hayro = "0.10.0"
+resvg = { version = "0.51.0", default-features = false, features = ["svgz", "raster-images"] }
+ctdozlite-native-video-codec = { path = "crates/native-video-codec" }
+ctdozlite-native-video-ingress = { path = "crates/native-video-ingress" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # StatusNotifierItem tray icon (GNOME AppIndicator extension, KDE, XFCE); pure-Rust D-Bus via zbus.
 ksni = "0.3"
+raw-window-handle = "0.6"
+# Guest xdg_activation.activate on winit's wl_display (Plasma tray token → raise).
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = { version = "0.31", features = ["system"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Drives the vendored IME translation in tests/ime_commit_integration.rs.
+egui-winit = { version = "0.29", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 # `flock` for the single-instance GUI lock (already in the tree via other crates).
@@ -63,12 +84,21 @@ libc = "0.2"
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Printing",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_Xps",
+    "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
+    "Win32_UI_Controls",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
 
 [lib]
 name = "zalo_rust"
@@ -119,14 +149,30 @@ assets = [
     ["README.md", "usr/share/doc/ctdozlite/README.md", "644"],
 ]
 
+[features]
+default = []
+wasm-zproto = ["dep:wasmtime"]
+
 [profile.release]
 # Preserve PE debug/symbol metadata on Windows MSVC builds so unsigned binaries and
 # Inno Setup installers do not trigger Microsoft Defender's stripped-PE ML heuristics (#58).
 # Linux release jobs run `strip` explicitly in CI.
 strip = "none"
 
+[profile.preprod]
+inherits = "release"
+opt-level = 1
+codegen-units = 16
+incremental = true
+lto = false
+debug = 0
+
 [profile.dev]
 debug = 0
+codegen-units = 16
+
+[profile.dev.package."*"]
+opt-level = 2
 
 [profile.test]
 debug = 0

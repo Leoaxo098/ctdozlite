@@ -106,10 +106,10 @@ struct AppTray {
 
 impl AppTray {
     fn show_window(&self) {
-        self.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        self.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-        self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        self.ctx.request_repaint();
+        crate::window_activate::capture_ksni_xdg_token();
+        let activated = crate::window_activate::try_activate_pending_on_cached_surface();
+        // Attention only when activate did not submit (no token / no ptrs / local fail).
+        crate::window_activate::request_show_window(&self.ctx, !activated);
     }
 }
 
@@ -201,26 +201,16 @@ impl ksni::Tray for AppTray {
 }
 
 fn render_icons() -> TrayIcons {
-    let base = image::load_from_memory(crate::gui::theme::APP_ICON_PNG)
-        .map(|img| img.into_rgba8())
-        .ok();
     let render = |with_dot: bool| -> Vec<ksni::Icon> {
-        let Some(base) = &base else {
-            return Vec::new();
-        };
         ICON_SIZES
             .iter()
-            .map(|&size| {
-                let mut img = image::imageops::resize(
-                    base,
-                    size,
-                    size,
-                    image::imageops::FilterType::Lanczos3,
-                );
+            .filter_map(|&size| {
+                let rgba = crate::gui::theme::render_app_logo_rgba(size)?;
+                let mut img = image::RgbaImage::from_raw(size, size, rgba)?;
                 if with_dot {
                     draw_unread_dot(&mut img);
                 }
-                to_ksni_icon(img)
+                Some(to_ksni_icon(img))
             })
             .collect()
     };
