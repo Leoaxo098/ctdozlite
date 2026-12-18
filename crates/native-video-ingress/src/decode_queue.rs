@@ -60,6 +60,19 @@ impl DecodeQueue {
         self.synced.store(true, Ordering::Release);
         true
     }
+
+    /// Publish a decoded frame only while no reset is pending.
+    /// The callback runs under the queue lock and must not block or reenter the queue.
+    pub fn commit_frame(&self, publish: impl FnOnce()) -> bool {
+        let state = self.lock();
+        if state.reset {
+            return false;
+        }
+        publish();
+        self.synced.store(true, Ordering::Release);
+        true
+    }
+
     /// Waits at most `timeout` (capped at 100 ms so owner cancellation stays responsive),
     /// returning a pending reset before any next unit.
     pub fn pop(&self, timeout: Duration) -> (bool, Option<Vec<u8>>) {
