@@ -1269,6 +1269,8 @@ struct PureRustCallState {
     partner_name: String,
     is_video: bool,
     cam_enabled: bool,
+    mic_enabled: bool,
+    media_starting: bool,
     is_group: bool,
     is_caller: bool,
     is_connected: bool,
@@ -2326,6 +2328,7 @@ enum CallEngineCmd {
         partner_id: String,
         partner_name: String,
         is_video: bool,
+        cam_enabled: bool,
         is_group: bool,
     },
     AnswerCall {
@@ -2370,8 +2373,10 @@ impl CallBridge {
                         partner_id,
                         partner_name,
                         is_video,
+                        cam_enabled,
                         is_group,
                     } => {
+                        let cam_enabled = is_video && cam_enabled;
                         // Outbound-dial lock: refuse everything but the three test accounts before
                         // any server contact, and surface it in the call overlay.
                         if let Err(e) =
@@ -2743,7 +2748,7 @@ impl CallBridge {
                                             "userId": from_uid_u32 as u64,
                                             "callState": 3,
                                             "audioState": 1,
-                                            "videoState": if is_video { 1 } else { 0 },
+                                            "videoState": if cam_enabled { 1 } else { 0 },
                                             "params": ""
                                         });
                                         let _ =
@@ -2753,29 +2758,20 @@ impl CallBridge {
                                             Some(sess_id.clone()),
                                             true,
                                         );
-                                        let media_handle =
-                                            crate::media::MediaHandle::start_with_sockets(
-                                                rtp_ip.clone(),
-                                                rtcp_ip.clone(),
-                                                from_uid_u32,
-                                                partner_uid_u32,
-                                                true,
-                                                zrtp_probe.token,
-                                                udp_rtp_sock.clone(),
-                                                udp_rtcp_sock.clone(),
-                                                0,
-                                                is_video,
-                                                Some(gui_tx_clone.clone()),
-                                                Some(ctx_clone.clone()),
-                                            )
-                                            .ok();
-                                        *active_clone.lock().await = Some(PureRustCallState {
+                                        let media_rtp = rtp_ip.clone();
+                                        let media_rtcp = rtcp_ip.clone();
+                                        let media_rtp_sock = udp_rtp_sock.clone();
+                                        let media_rtcp_sock = udp_rtcp_sock.clone();
+                                        let mut active = active_clone.lock().await;
+                                        *active = Some(PureRustCallState {
                                             call_id: real_call_id,
                                             thread_id: partner_id.clone(),
                                             partner_id,
                                             partner_name: grp_name.clone(),
                                             is_video,
-                                            cam_enabled: is_video,
+                                            cam_enabled,
+                                            mic_enabled: true,
+                                            media_starting: true,
                                             is_group: true,
                                             is_caller: true,
                                             is_connected: false,
@@ -2797,11 +2793,36 @@ impl CallBridge {
                                             udp_rtcp_sock,
                                             keepalive_abort,
                                             audio: None,
-                                            media: media_handle,
+                                            media: None,
                                             extra_legs: Vec::new(),
                                             invite_payload: Value::Null,
                                             ringing_sent: true,
                                         });
+                                        drop(active);
+                                        let media_handle = crate::media::MediaHandle::start_with_sockets_camera(
+                                            media_rtp, media_rtcp, from_uid_u32, partner_uid_u32,
+                                            true, zrtp_probe.token, media_rtp_sock, media_rtcp_sock,
+                                            0, is_video, cam_enabled, Some(gui_tx_clone.clone()),
+                                            Some(ctx_clone.clone()),
+                                        ).ok();
+                                        let mut active = active_clone.lock().await;
+                                        let attached = if let Some(st) = active.as_mut().filter(|st| st.call_id == real_call_id) {
+                                            st.media_starting = false;
+                                            if let Some(media) = &media_handle {
+                                                media.set_mic_muted(!st.mic_enabled);
+                                                if !st.cam_enabled || !cam_enabled {
+                                                    media.set_cam_enabled(st.cam_enabled);
+                                                }
+                                            }
+                                            st.media = media_handle;
+                                            true
+                                        } else {
+                                            false
+                                        };
+                                        drop(active);
+                                        if !attached {
+                                            return;
+                                        }
                                         let _ = gui_tx_clone
                                             .send(GuiEvent::CallStateChanged("calling".into()));
                                         let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
@@ -3050,7 +3071,9 @@ impl CallBridge {
                                 partner_id: primary.partner_id.clone(),
                                 partner_name: partner_name.clone(),
                                 is_video,
-                                cam_enabled: is_video,
+                                cam_enabled,
+                                mic_enabled: true,
+                                media_starting: false,
                                 is_group,
                                 is_caller: true,
                                 is_connected: false,
@@ -3326,7 +3349,7 @@ impl CallBridge {
                                     } else {
                                         crate::media::set_group_srtp_key(None, false);
                                     }
-                                    match crate::media::MediaHandle::start_with_sockets(
+                                    match crate::media::MediaHandle::start_with_sockets_camera(
                                         st.rtp_ip.clone(),
                                         st.rtcp_ip.clone(),
                                         st.from_uid_u32,
@@ -3337,6 +3360,7 @@ impl CallBridge {
                                         st.udp_rtcp_sock.clone(),
                                         0,
                                         st.is_video,
+                                        st.is_video && !cam_start_off,
                                         Some(gui_tx_clone.clone()),
                                         Some(ctx_clone.clone()),
                                     ) {
@@ -3479,13 +3503,18 @@ impl CallBridge {
                         if let Some(ref mut st) = *guard {
                             st.is_video = st.is_video || is_on_cam;
                             st.cam_enabled = is_on_cam;
-                            if st.media.is_none() && is_on_cam && can_upgrade_call_media(st) {
+                            st.mic_enabled = is_on_mic;
+                            if st.media.is_none()
+                                && !st.media_starting
+                                && is_on_cam
+                                && can_upgrade_call_media(st)
+                            {
                                 let rtcp_addr = if st.rtcp_ip.trim().is_empty() {
                                     st.rtp_ip.clone()
                                 } else {
                                     st.rtcp_ip.clone()
                                 };
-                                st.media = crate::media::MediaHandle::start_with_sockets(
+                                st.media = crate::media::MediaHandle::start_with_sockets_camera(
                                     st.rtp_ip.clone(),
                                     rtcp_addr,
                                     st.from_uid_u32,
@@ -3496,6 +3525,7 @@ impl CallBridge {
                                     st.udp_rtcp_sock.clone(),
                                     0,
                                     true,
+                                    is_on_cam,
                                     Some(gui_tx.clone()),
                                     Some(egui_ctx.clone()),
                                 )
@@ -4066,6 +4096,7 @@ impl CallBridge {
                                             } else {
                                                 // Primary is already connected; connect this additional member leg in parallel!
                                                 let is_vid = st.is_video;
+                                                let cam_enabled = st.cam_enabled;
                                                 let leg = &mut st.extra_legs[idx];
                                                 leg.is_connected = true;
                                                 let ans_media = event_media_params(&data);
@@ -4096,7 +4127,7 @@ impl CallBridge {
                                                     let _ = rsock.try_send_to(&pkt_p, target);
                                                 }
                                                 leg.media =
-                                                    crate::media::MediaHandle::start_with_sockets(
+                                                    crate::media::MediaHandle::start_with_sockets_camera(
                                                         leg.rtp_ip.clone(),
                                                         leg.rtcp_ip.clone(),
                                                         leg.from_uid_u32,
@@ -4107,6 +4138,7 @@ impl CallBridge {
                                                         leg.udp_rtcp_sock.clone(),
                                                         (idx as u16) + 1,
                                                         is_vid,
+                                                        cam_enabled,
                                                         Some(gui_tx.clone()),
                                                         Some(egui_ctx.clone()),
                                                     )
@@ -4208,8 +4240,8 @@ impl CallBridge {
                                         }
                                         let is_group_call = st.is_group;
                                         if !(is_group_call
-                                            && st.media.is_some()
-                                            && st.relay_token != 0)
+                                            && (st.media_starting
+                                                || (st.media.is_some() && st.relay_token != 0)))
                                         {
                                             st.media = None;
                                             if st.is_group {
@@ -4220,7 +4252,7 @@ impl CallBridge {
                                             } else {
                                                 crate::media::set_group_srtp_key(None, false);
                                             }
-                                            match crate::media::MediaHandle::start_with_sockets(
+                                            match crate::media::MediaHandle::start_with_sockets_camera(
                                                 st.rtp_ip.clone(),
                                                 st.rtcp_ip.clone(),
                                                 st.from_uid_u32,
@@ -4231,6 +4263,7 @@ impl CallBridge {
                                                 st.udp_rtcp_sock.clone(),
                                                 0,
                                                 st.is_video,
+                                                st.cam_enabled,
                                                 Some(gui_tx.clone()),
                                                 Some(egui_ctx.clone()),
                                             ) {
@@ -4253,7 +4286,8 @@ impl CallBridge {
                                         let call_id = st.call_id;
                                         let callee_id = st.partner_id.clone();
                                         let is_vid_now = st.is_video;
-                                        let cam_now = st.cam_enabled;
+                                        let cam_now = st.cam_enabled
+                                            && st.media.as_ref().is_some_and(|media| media.camera_enabled());
                                         let group_host_now = st.group_host_call.clone();
                                         let self_uid32_now = st.from_uid_u32;
                                         if is_group_call {
@@ -4725,6 +4759,8 @@ impl CallBridge {
                                             partner_name: caller_name.clone(),
                                             is_video,
                                             cam_enabled: is_video,
+                                            mic_enabled: true,
+                                            media_starting: false,
                                             is_group,
                                             is_caller: false,
                                             is_connected: false,
@@ -4823,12 +4859,14 @@ impl CallBridge {
         partner_name: &str,
         _partner_avatar: Option<&str>,
         is_video: bool,
+        cam_enabled: bool,
         is_group: bool,
     ) {
         let _ = self.cmd_tx.send(CallEngineCmd::MakeCall {
             partner_id: partner_id.to_string(),
             partner_name: partner_name.to_string(),
             is_video,
+            cam_enabled,
             is_group,
         });
     }

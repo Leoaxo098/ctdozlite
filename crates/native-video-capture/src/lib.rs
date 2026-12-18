@@ -1,7 +1,3 @@
-// Native camera discovery and RGB capture isolated in a same-executable helper.
-//
-// A killed helper releases blocking driver reads before its owned pipe reader is joined.
-
 use anyhow::{anyhow, bail, Context, Result};
 use nokhwa::{
     pixel_format::RgbFormat,
@@ -79,6 +75,9 @@ pub fn resolve_device(devices: &[CameraDevice], selection: &str) -> Result<Strin
 
 /// Discover native devices in a helper without opening their capture streams.
 ///
+/// A stuck helper is handed to a cleanup task that reaps the child and joins
+/// its pipe reader in order so discovery stays within its deadline.
+///
 /// # Errors
 /// Returns an error after five seconds, on invalid/oversized output or backend failure.
 /// Call this from a worker; never from the UI thread (INV-3).
@@ -98,13 +97,10 @@ pub fn list_devices() -> Result<Vec<CameraDevice>> {
                 .take((MAX_LIST_BYTES + 1) as u64)
                 .read_to_end(&mut bytes)
                 .map(|_| bytes);
-            // The owner may already have timed out and closed the receiver.
             let _ = tx.send(result);
         })
         .context("Không tạo được luồng đọc camera.")?;
     let output = rx.recv_timeout(Duration::from_secs(5));
-    // A stuck helper must not extend discovery past its deadline: hand the
-    // child and reader to a cleanup task that reaps and joins them in order.
     thread::Builder::new()
         .name("native-camera-list-cleanup".into())
         .spawn(move || {
@@ -244,7 +240,6 @@ impl CameraProcess {
 
 impl Drop for CameraProcess {
     fn drop(&mut self) {
-        // Cleanup cannot report errors during unwinding; stop remains available explicitly.
         let _ = self.stop();
     }
 }
@@ -252,7 +247,7 @@ impl Drop for CameraProcess {
 struct HelperChild {
     child: Child,
     reaped: bool,
-    // Bounded stderr drain kept separate from the RGB frame protocol.
+    /// Bounded stderr drain kept separate from the RGB frame protocol.
     diagnostics: Option<JoinHandle<String>>,
     diagnostic_text: Option<String>,
 }
@@ -260,6 +255,8 @@ struct HelperChild {
 impl HelperChild {
     /// Start the current executable in helper mode with dedicated stdout and
     /// stderr pipes and an environment limited to OS and temporary-directory paths.
+    /// If the stderr drain cannot start, its pipe is dropped so the helper gets
+    /// EPIPE instead of blocking on a full stderr buffer.
     ///
     /// # Errors
     /// Returns an error if the executable path cannot be resolved or the child
@@ -271,7 +268,6 @@ impl HelperChild {
             .env_clear()
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            // Diagnostics stay off the frame pipe and are bounded by the drain.
             .stderr(Stdio::piped());
         for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
             if let Some(value) = std::env::var_os(key) {
@@ -287,8 +283,6 @@ impl HelperChild {
             .spawn()
             .context("Không khởi chạy được camera gốc.")?;
         let diagnostics = child.stderr.take().and_then(|stderr| {
-            // If the drain cannot start, dropping the pipe gives the helper EPIPE
-            // rather than letting a chatty backend block on stderr.
             thread::Builder::new()
                 .name("native-camera-stderr".into())
                 .spawn(move || read_diagnostics(stderr))
@@ -303,7 +297,8 @@ impl HelperChild {
     }
 
     /// Terminate the helper if it is still running, reap it exactly once, and
-    /// collect the bounded diagnostics its stderr produced.
+    /// collect the bounded diagnostics its stderr produced. The owned helper
+    /// spawns no descendants, so killing it closes the sole pipe writer.
     ///
     /// # Errors
     /// Returns an error if the child's status is unavailable, termination
@@ -311,7 +306,6 @@ impl HelperChild {
     fn stop(&mut self) -> Result<()> {
         if !self.reaped {
             if self.child.try_wait()?.is_none() {
-                // The owned helper spawns no descendants; killing it closes the sole pipe writer.
                 if let Err(error) = self.child.kill() {
                     if self.child.try_wait()?.is_none() {
                         return Err(error).context("Không dừng được camera gốc.");
@@ -367,18 +361,16 @@ fn with_diagnostics(error: anyhow::Error, diagnostics: Option<String>) -> anyhow
 
 impl Drop for HelperChild {
     fn drop(&mut self) {
-        // Every early return must still release the native driver process.
         let _ = self.stop();
     }
 }
 
 /// Drain the helper pipe into a single replaceable frame slot. A terminal
-/// read error wakes the consumer with the failure reason.
+/// read error wakes the consumer with the failure reason. The slot bounds
+/// queued frames, and the lock guards metadata only after pipe I/O completes.
 fn read_frames(mut reader: impl Read, mailbox: Mailbox) {
     loop {
         let result = read_frame(&mut reader);
-        // A single replaceable slot prevents a slow encoder from accumulating raw frames.
-        // This short lock protects metadata/ownership only; pipe I/O occurs before it.
         let mut slot = mailbox.0.lock().unwrap_or_else(|error| error.into_inner());
         match result {
             Ok(frame) => slot.latest = Some(frame),
@@ -545,11 +537,12 @@ fn write_devices(writer: &mut impl Write, devices: &[CameraDevice]) -> Result<()
 }
 
 /// Query native camera devices without triggering capture permission.
+/// Enumeration does not initialize the backend; macOS permission is requested
+/// only when capture starts.
 ///
 /// # Errors
 /// Returns an error if enumeration fails or returns an invalid device list.
 fn native_devices() -> Result<Vec<CameraDevice>> {
-    // Enumeration does not call initialization: macOS permission is requested only on capture.
     let devices = nokhwa::query(nokhwa::utils::ApiBackend::Auto)
         .context("Không liệt kê được camera gốc trên hệ điều hành này.")?
         .into_iter()
@@ -615,6 +608,10 @@ fn open_camera(index: CameraIndex) -> Result<Camera> {
 /// pre-applies a driver default before refining the mode on Linux, so every
 /// platform reads its backend's complete mode list directly.
 ///
+/// The macOS backend's `set_all` chooses the last format with matching
+/// resolution but may reuse a frame-rate range from an earlier entry, so only
+/// the last format per resolution is kept.
+///
 /// # Errors
 /// Returns an error if the backend cannot read the device modes.
 fn supported_formats(index: &CameraIndex) -> Result<Vec<CameraFormat>> {
@@ -623,10 +620,6 @@ fn supported_formats(index: &CameraIndex) -> Result<Vec<CameraFormat>> {
         use std::collections::{HashMap, HashSet};
         let device = nokhwa_bindings_macos::AVCaptureDevice::new(index).context(CAMERA_STOPPED)?;
         let raw = device.supported_formats_raw().context(CAMERA_STOPPED)?;
-        // nokhwa-bindings-macos `set_all` selects the last device format with a
-        // matching resolution (ignoring fourcc) but can reuse a frame-rate
-        // range from an earlier entry. Keep only the last format per resolution
-        // so the chosen fourcc and frame rate always share one backend entry.
         let mut last_by_size = HashMap::new();
         for (position, format) in raw.iter().enumerate() {
             last_by_size.insert(
@@ -669,7 +662,7 @@ fn supported_formats(index: &CameraIndex) -> Result<Vec<CameraFormat>> {
 /// `CameraFormat` stores whole frames per second, so a truncated value such as
 /// 7 for `2/15` would be sent back to the driver as `1/7` and rejected.
 /// Intervals that cannot be represented exactly are excluded instead.
-// Stays outside the Linux gate so its regression test runs on every platform.
+/// Kept outside the Linux gate so its regression test runs on every platform.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn exact_fps(numerator: u32, denominator: u32) -> Option<u32> {
     (numerator != 0 && denominator % numerator == 0).then(|| denominator / numerator)
@@ -742,7 +735,6 @@ fn stepwise_fps(
         if next_denominator == 0 {
             break;
         }
-        // Stop once the next period exceeds the range's maximum.
         if next_numerator.saturating_mul(max_denominator)
             > max_numerator.saturating_mul(next_denominator)
         {
@@ -792,6 +784,8 @@ fn stepwise_axis(min: u32, max: u32, step: u32, target: u32) -> Vec<u32> {
 /// that list drops discrete intervals whose numerator is not 1 (e.g. 2/15),
 /// skips most stepwise frame sizes, and inverts its stepwise interval
 /// denominator check. This reads the same ioctls without those defects.
+/// Unsupported interval queries are skipped per size while other sizes and
+/// pixel formats remain usable.
 ///
 /// # Errors
 /// Returns an error if the device node cannot be opened or the frame size
@@ -832,8 +826,6 @@ fn v4l_linux_modes(index: &CameraIndex) -> Result<Vec<CameraFormat>> {
                 }
             };
             for v4l::framesize::Discrete { width, height } in sizes {
-                // An unsupported interval query is per-size; keep other sizes
-                // and pixel formats usable, but surface device-wide failures.
                 let intervals = match device.enum_frameintervals(description.fourcc, width, height)
                 {
                     Ok(intervals) => intervals,
@@ -961,7 +953,10 @@ fn packed_input<'a>(
 }
 
 /// Convert a camera buffer to packed RGB with allocation limits derived from
-/// the reported dimensions.
+/// the reported dimensions. The Linux backend maps the driver buffer without
+/// stripping row stride, so row padding is removed before decoding.
+/// nokhwa-core 0.1.9 rejects odd dimensions for packed BGR888, which is
+/// handled directly because BGR has no chroma subsampling.
 ///
 /// # Errors
 /// Returns an error for invalid dimensions, unexpected data lengths,
@@ -999,15 +994,12 @@ fn decode_rgb(buffer: &nokhwa::Buffer) -> Result<RawFrame> {
             FrameFormat::GRAY => pixels,
             _ => bail!("Định dạng hình ảnh camera không hợp lệ."),
         };
-        // The Linux backend maps the driver buffer without stripping row stride.
         let packed = packed_input(data, width, height, format)?;
         if packed.len() != input_len {
             bail!("Độ dài dữ liệu camera không hợp lệ.");
         }
         let mut rgb = vec![0; expected];
         if format == FrameFormat::RAWBGR {
-            // nokhwa-core 0.1.9 incorrectly requires even dimensions for packed BGR888.
-            // BGR has no chroma subsampling: every validated three-byte pixel stands alone.
             for (input, output) in packed.chunks_exact(3).zip(rgb.chunks_exact_mut(3)) {
                 output.copy_from_slice(&[input[2], input[1], input[0]]);
             }
@@ -1025,7 +1017,8 @@ fn decode_rgb(buffer: &nokhwa::Buffer) -> Result<RawFrame> {
 }
 
 /// Run native capture in the helper process and stream packed RGB frames to
-/// stdout at a target cadence of 15 frames per second.
+/// stdout at a target cadence of 15 frames per second. The helper can be
+/// killed while a macOS permission dialog is still open.
 ///
 /// # Errors
 /// Returns an error if the camera selection, permission, native capture,
@@ -1036,7 +1029,6 @@ fn capture_native(device_id: &str) -> Result<()> {
     {
         let (tx, rx) = mpsc::sync_channel(1);
         nokhwa::nokhwa_initialize(move |granted| {
-            // The helper can be killed while a system permission dialog is still open.
             let _ = tx.send(granted);
         });
         if !rx.recv_timeout(Duration::from_secs(120)).unwrap_or(false) {
